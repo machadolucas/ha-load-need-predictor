@@ -109,6 +109,35 @@ async def test_capture_ignores_invalid_delivery(hass: HomeAssistant) -> None:
     assert coordinator.data[sid].rolling_mae_minutes is None  # nothing in the ring
 
 
+async def test_capture_retries_missing_data_but_learns_only_once(hass: HomeAssistant) -> None:
+    entry, coordinator = await _setup(hass)
+    async_mock_service(hass, "number", "set_value")
+    await coordinator.async_predict_and_push()
+    sid = next(iter(coordinator.load_configs()))
+    with patch(_STATS, new=AsyncMock(side_effect=[None, 6.9, 12.0])) as read:
+        await coordinator.async_capture_and_log()
+        await coordinator.async_capture_and_log()
+        row = dict(coordinator.training[sid][-1])
+        assert row["actual_kwh"] == 6.9
+        # A reload or a second local firing must not count this date again.
+        await hass.config_entries.async_reload(entry.entry_id)
+        coordinator = entry.runtime_data.load
+        await coordinator.async_capture_and_log()
+    assert coordinator.training[sid][-1] == row
+    assert coordinator.models[sid].sample_count == 1
+    assert coordinator.eval_errors[sid] == [12]
+    assert read.await_count == 2
+
+
+async def test_nonfinite_context_does_not_reach_store(hass: HomeAssistant) -> None:
+    import json
+
+    _, coordinator = await _setup(hass)
+    hass.states.async_set("sensor.outdoor", "NaN")
+    assert coordinator._state_float("sensor.outdoor") is None
+    json.dumps(coordinator._runtime_snapshot(), allow_nan=False)
+
+
 async def test_capture_without_prediction_records_actual_only(hass: HomeAssistant) -> None:
     entry, coordinator = await _setup(hass)
     with patch(_STATS, new=AsyncMock(return_value=6.0)):

@@ -11,6 +11,7 @@ query fails — a DB hiccup must never take the sensors or the daily jobs down.
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime, timedelta
 from functools import partial
 
@@ -105,7 +106,13 @@ async def async_statistic_change(
         _LOGGER.warning("Reading the %s statistic failed", entity_id, exc_info=True)
         return None
     change = (stat or {}).get("change")
-    return None if change is None else float(change)
+    if change is None or isinstance(change, bool):
+        return None
+    try:
+        value = float(change)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 async def async_daily_delivered_kwh(
@@ -186,6 +193,6 @@ async def async_commanded_minutes(
         _LOGGER.warning("Reading the %s history failed", entity_id, exc_info=True)
         return None
     states = (history or {}).get(entity_id)
-    if not states:
+    if not states or all(s.state in ("unknown", "unavailable") for s in states):
         return None
     return _on_minutes(states, start, end)

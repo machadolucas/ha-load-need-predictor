@@ -350,7 +350,7 @@ class LoadNeedPredictorCard extends HTMLElement {
 function tankRow(st) {
   if (!st) return "";
   const valid = st.state !== "" && Number.isFinite(Number(st.state));
-  const pct = valid ? Math.max(0, Math.min(100, Math.round(Number(st.state)))) : null;
+  const pct = valid ? Math.max(0, Math.min(100, Number(st.state))) : null;
   const a = st.attributes || {};
   const low = pct !== null && pct < 25 ? " low" : "";
   const quality = Array.isArray(a.quality_warnings) ? a.quality_warnings.filter((x) => typeof x === "string") : [];

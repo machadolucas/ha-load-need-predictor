@@ -225,6 +225,32 @@ def _finish(saved: dict[str, Any], end: str, reason: str | None = None) -> None:
             cycle["confident_events"] += 1
 
 
+def _copy_for_tick(saved: dict[str, Any]) -> dict[str, Any]:
+    """Clone mutable accumulators, sharing read-only completed history rows.
+
+    Only feedback edits completed events, and it takes its own copy. A tick
+    appends to the history lists, edits open rows and updates today's bounds.
+    """
+    result = dict(saved)
+    for key in ("events", "cycles"):
+        if key in saved:
+            result[key] = list(saved[key])
+    for key in ("cycle", "active_event"):
+        if key in saved:
+            result[key] = copy.deepcopy(saved[key])
+    if store := saved.get("appliance_observations"):
+        appliances = result["appliance_observations"] = dict(store)
+        appliances["runs"] = list(store.get("runs", []))
+        appliances["active_runs"] = copy.deepcopy(store.get("active_runs", {}))
+        daily = list(store.get("daily_bounds", []))
+        if daily:
+            daily[-1] = copy.deepcopy(daily[-1])
+        appliances["daily_bounds"] = daily
+    elif "appliance_observations" in saved:
+        result["appliance_observations"] = {}
+    return result
+
+
 def _prune(saved: dict[str, Any], now: datetime) -> None:
     cutoff = now - timedelta(days=RETENTION_DAYS)
     for key, limit in (("events", MAX_EVENTS), ("cycles", MAX_CYCLES)):
@@ -249,7 +275,7 @@ def _prune(saved: dict[str, Any], now: datetime) -> None:
 
 def prune_observation(saved: dict[str, Any], now_iso: str) -> dict[str, Any]:
     """Enforce wall-clock retention even when tracking has been disabled."""
-    result = copy.deepcopy(saved)
+    result = _copy_for_tick(saved)
     now = _time(now_iso)
     _prune(result, now)
     cutoff = now - timedelta(days=RETENTION_DAYS)
@@ -393,7 +419,7 @@ def _advance_appliances(
             valid_interval and previous.get(source) is False and inputs.appliance_boundaries_known
         )
         store["sequence"] += 1
-        if cycle_features is not None:
+        if cycle_features is not None and observed_start:
             cycle_features["appliances"][source]["run_starts_by_bucket"][bucket] += 1
         store["active_runs"][source] = {
             "id": f"{inputs.now_iso}/appliance/{store['sequence']}",
@@ -494,7 +520,7 @@ def advance_observation(saved: dict[str, Any] | None, inputs: ObservationInputs)
     Their intervals keep baseline draw and invalidate the current anchor cycle.
     A fresh anchor starts a synchronized cycle, including after HA restarts.
     """
-    result = copy.deepcopy(saved or {})
+    result = _copy_for_tick(saved or {})
     now = _time(inputs.now_iso)
     previous_iso = result.get("last_iso")
     elapsed = (now - _time(previous_iso)).total_seconds() if previous_iso else 0.0
@@ -769,7 +795,17 @@ def record_feedback(
     raise ValueError("Shower event ID is not retained or not completed")
 
 
-def summarize_observation(saved: dict[str, Any]) -> dict[str, Any]:
+@dataclass
+class ObservationCache:
+    """Per-tracker reuse of the two fits while their completed evidence is unchanged."""
+
+    evidence: tuple | None = None
+    refit: dict | None = None
+
+
+def summarize_observation(
+    saved: dict[str, Any], *, cache: ObservationCache | None = None
+) -> dict[str, Any]:
     """Small sensor/diagnostic view; absent comfort reports never imply safety."""
     events = saved.get("events", [])
     reports = [event["feedback"] for event in events if event.get("feedback")]
@@ -784,6 +820,7 @@ def summarize_observation(saved: dict[str, Any]) -> dict[str, Any]:
         )
     last_hot = saved.get("last_likely_hot_draw_iso")
     last_tick = saved.get("last_iso")
+    profiles = _appliance_summary(saved)
     return {
         "mode": "shadow",
         "automatic_promotion": False,
@@ -810,8 +847,8 @@ def summarize_observation(saved: dict[str, Any]) -> dict[str, Any]:
             if _plausible_shower(event)
         ],
         "latest": copy.deepcopy(saved.get("latest", {})),
-        "evaluation": evaluate_observations(saved),
-        "appliance_profiles": _appliance_summary(saved),
+        "evaluation": _evaluate(saved, profiles, cache),
+        "appliance_profiles": profiles,
     }
 
 
@@ -946,14 +983,31 @@ def evaluate_observations(saved: dict[str, Any]) -> dict[str, Any]:
     development window and the later half is held out. A changed source setup
     starts its own evidence window instead of borrowing acceptance from old data.
     """
+    return _evaluate(saved, _appliance_summary(saved), None)
+
+
+def _evaluate(saved: dict, profiles: dict, cache: ObservationCache | None) -> dict:
     rows = _eligible_cycles(saved)
+    # Compare the completed rows themselves, not just counts: at the
+    # retention cap a newly finished run can replace an expired one.
+    evidence = (
+        saved.get("source_signature"),
+        tuple(saved.get("cycles", [])),
+        tuple(saved.get("appliance_observations", {}).get("runs", [])),
+    )
+    if cache is not None and evidence == cache.evidence and cache.refit is not None:
+        refit = cache.refit
+    else:
+        refit = _appliance_refit(saved, rows)
+        if cache is not None:
+            cache.evidence, cache.refit = evidence, refit
     report: dict[str, Any] = {
         "status": "insufficient_evidence",
         "eligible_cycles": len(rows),
         "automatic_promotion": False,
         "comfort_risk": "not_inferred_from_anchor_residuals",
-        "appliance_exploration": evaluate_appliance_exploration(saved),
-        "appliance_refit": evaluate_appliance_refit(saved),
+        "appliance_exploration": _appliance_exploration(profiles, rows),
+        "appliance_refit": refit,
     }
     if len(rows) < 12:
         return report
@@ -1103,7 +1157,11 @@ def _fit_refit(rows: list[dict[str, Any]], volumes: dict[str, float]) -> list[fl
 
 def evaluate_appliance_refit(saved: dict[str, Any]) -> dict[str, Any]:
     """Refit both hypotheses on early cycles and compare only later residuals."""
-    rows = [row for row in _eligible_cycles(saved) if _has_refit_features(row)]
+    return _appliance_refit(saved, _eligible_cycles(saved))
+
+
+def _appliance_refit(saved: dict, eligible: list[dict]) -> dict:
+    rows = [row for row in eligible if _has_refit_features(row)]
     train, heldout = rows[: len(rows) // 2], rows[len(rows) // 2 :]
     heldout_start = heldout[0]["start"] if heldout else None
     sources = {source for row in rows for source in row["features"]["appliances"]}
@@ -1193,7 +1251,10 @@ def evaluate_appliance_exploration(saved: dict[str, Any]) -> dict[str, Any]:
     draw. It is intentionally excluded from ``passes_shadow_comparison`` and
     cannot validate any per-program appliance volume or cold-water ownership.
     """
-    profiles = _appliance_summary(saved)
+    return _appliance_exploration(_appliance_summary(saved), _eligible_cycles(saved))
+
+
+def _appliance_exploration(profiles: dict, rows: list[dict]) -> dict:
     report: dict[str, Any] = {
         "status": "unvalidated_upper_bound"
         if profiles["status"] == "observational_only"
@@ -1204,7 +1265,6 @@ def evaluate_appliance_exploration(saved: dict[str, Any]) -> dict[str, Any]:
         "exploratory_cold_upper_liters": profiles["exploratory_cold_upper_liters"],
         "exploratory_max_draw_reduction_kwh": profiles["exploratory_max_draw_reduction_kwh"],
     }
-    rows = _eligible_cycles(saved)
     report["eligible_cycles"] = len(rows)
     if len(rows) >= 12:
         heldout = rows[len(rows) // 2 :]

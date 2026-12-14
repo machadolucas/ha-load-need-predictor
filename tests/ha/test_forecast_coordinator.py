@@ -7,21 +7,25 @@ into 15-min slots.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant, SupportsResponse
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.load_need_predictor.const import DOMAIN, SUBENTRY_TYPE_PRICE_FORECAST
+from custom_components.load_need_predictor.forecast_source import WattcastFetch
+from custom_components.load_need_predictor.spot_forecast import parse_wattcast
 
 _MOD = "custom_components.load_need_predictor.forecast_coordinator"
 
 
-async def _setup(hass: HomeAssistant, forecast_days: int = 2):
+async def _setup(hass: HomeAssistant, forecast_days: int = 2, *, use_wattcast: bool = False):
     base = dt_util.start_of_local_day() + timedelta(days=1)  # local midnight tomorrow
     # Wind series: hourly 2.0 GW covering the next ~3 local days.
     data = [
@@ -73,7 +77,7 @@ async def _setup(hass: HomeAssistant, forecast_days: int = 2):
                     "weather_entity": "weather.home",
                     "temp_history_entity": "sensor.temp",
                     "forecast_days": forecast_days,
-                    "use_wattcast": False,
+                    "use_wattcast": use_wattcast,
                 },
             )
         ],
@@ -92,6 +96,164 @@ async def test_forecast_builds_on_setup(hass: HomeAssistant, no_wattcast_network
     assert fc.slots.get(sid)  # non-empty
     assert fc.data[sid].status == "ok"
     no_wattcast_network.assert_not_awaited()  # use_wattcast: False never fetches
+
+
+async def test_local_forecast_refreshes_hourly_without_wattcast(
+    hass: HomeAssistant, freezer, no_wattcast_network
+) -> None:
+    freezer.move_to("2026-09-24T11:00:00+00:00")
+    _, fc = await _setup(hass)
+    sid = next(iter(fc.forecast_configs()))
+    day = dt_util.start_of_local_day().date() + timedelta(days=1)
+    original = fc.local_daily[sid][day]
+    with patch(
+        f"{_MOD}.async_daily_temp_forecast", new=AsyncMock(return_value={day: 10})
+    ) as weather:
+        freezer.tick(timedelta(minutes=55))
+        await fc.async_tick()
+        weather.assert_not_awaited()
+
+        freezer.tick(timedelta(minutes=5))
+        await fc.async_tick()
+        weather.assert_awaited_once()
+
+    assert fc.local_daily[sid][day] != original
+    assert fc.data[sid].slots[0]["buy"] == fc.local_daily[sid][day]
+    no_wattcast_network.assert_not_awaited()
+
+
+async def test_local_forecast_refreshes_at_midnight_before_next_hour(
+    hass: HomeAssistant, freezer
+) -> None:
+    freezer.move_to("2026-09-24T12:00:00+00:00")
+    midnight = dt_util.start_of_local_day() + timedelta(days=1)
+    freezer.move_to(midnight - timedelta(minutes=5))
+    _, fc = await _setup(hass)
+    sid = next(iter(fc.forecast_configs()))
+    new_day = midnight.date() + timedelta(days=2)
+    assert new_day not in fc.local_daily[sid]
+
+    with patch(
+        f"{_MOD}.async_daily_temp_forecast", new=AsyncMock(return_value={new_day: 10})
+    ) as weather:
+        freezer.move_to(midnight)
+        await fc.async_tick()
+
+    weather.assert_awaited_once()
+    assert new_day in fc.local_daily[sid]
+    assert dt_util.parse_datetime(fc.data[sid].slots[0]["start"]).date() == new_day
+
+
+async def test_local_forecast_survives_brief_weather_outage_then_expires(
+    hass: HomeAssistant, freezer, no_wattcast_network
+) -> None:
+    freezer.move_to("2026-09-24T11:00:00+00:00")
+    _, fc = await _setup(hass, use_wattcast=True)
+    sid = next(iter(fc.forecast_configs()))
+    forecast = fc.data[sid].slots
+    assert forecast
+
+    with patch(f"{_MOD}.async_daily_temp_forecast", new=AsyncMock(return_value={})) as weather:
+        freezer.tick(timedelta(hours=1))
+        await fc.async_tick()
+        assert fc.data[sid].slots == forecast
+        weather.assert_awaited_once()
+
+        freezer.tick(timedelta(hours=2))
+        await fc.async_tick()
+        assert weather.await_count == 2
+
+    assert fc.data[sid].status == "no_data"
+    assert no_wattcast_network.await_count == 3  # setup plus the ordinary due retries
+
+
+async def test_build_reads_weather_once_when_wattcast_fetch_is_due(
+    hass: HomeAssistant, freezer, no_wattcast_network
+) -> None:
+    freezer.move_to("2026-09-24T11:00:00+00:00")
+    _, fc = await _setup(hass, use_wattcast=True)
+    sid = next(iter(fc.forecast_configs()))
+    day = dt_util.start_of_local_day().date() + timedelta(days=1)
+    freezer.tick(timedelta(hours=1))
+    now = dt_util.utcnow()
+    series = parse_wattcast(
+        {"madeAt": now.timestamp(), "forecast": [{"ts": now.timestamp(), "p50": 50}]}
+    )
+    assert series is not None
+    no_wattcast_network.return_value = WattcastFetch(series)
+
+    with patch(
+        f"{_MOD}.async_daily_temp_forecast", new=AsyncMock(return_value={day: 10})
+    ) as weather:
+        await fc.async_build_forecast()
+
+    weather.assert_awaited_once()
+    assert fc.wattcast[sid] == series
+    assert no_wattcast_network.await_count == 2
+
+
+async def test_unchanged_response_checks_existing_failure_for_repair(
+    hass: HomeAssistant, freezer, no_wattcast_network
+) -> None:
+    freezer.move_to("2026-09-24T11:00:00+00:00")
+    now = dt_util.utcnow()
+    series = parse_wattcast(
+        {"madeAt": now.timestamp(), "forecast": [{"ts": now.timestamp(), "p50": 50}]}
+    )
+    assert series is not None
+    no_wattcast_network.return_value = WattcastFetch(series)
+    _, fc = await _setup(hass, use_wattcast=True)
+    sid = next(iter(fc.forecast_configs()))
+    issue_id = f"wattcast_unreachable_{sid}"
+
+    freezer.move_to(fc.fetch[sid].next_fetch)
+    no_wattcast_network.return_value = WattcastFetch(None, "timeout")
+    await fc.async_tick()
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+
+    no_wattcast_network.return_value = WattcastFetch(series)
+    freezer.tick(timedelta(hours=6))
+    await fc.async_tick()
+
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
+    assert fc.fetch[sid].last_error == "timeout"
+    assert fc.wattcast[sid] is series
+
+
+async def test_flush_drains_build_and_rejects_late_work(hass: HomeAssistant) -> None:
+    _, fc = await _setup(hass)
+    refit_started, release_refit, flush_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def refit(*args):
+        refit_started.set()
+        await release_refit.wait()
+
+    async def flush():
+        flush_started.set()
+        await fc.async_flush()
+
+    with (
+        patch.object(fc, "_refit_local", new=AsyncMock(side_effect=refit)) as fit,
+        patch.object(fc, "_rebuild", wraps=fc._rebuild) as rebuild,
+        patch.object(fc._store, "async_save_now", new=AsyncMock()),
+        patch.object(fc, "async_persist", wraps=fc.async_persist) as persist,
+    ):
+        build_task = asyncio.create_task(fc.async_build_forecast())
+        await refit_started.wait()
+        flush_task = asyncio.create_task(flush())
+        await flush_started.wait()
+        waited_for_build = not flush_task.done()
+        release_refit.set()
+        await asyncio.gather(build_task, flush_task)
+
+        await fc.async_tick(force_rebuild=True)
+        await fc.async_build_forecast()
+        await fc.async_evaluate()
+
+    assert waited_for_build
+    fit.assert_awaited_once()
+    rebuild.assert_called_once()
+    persist.assert_called_once()
 
 
 async def test_build_produces_scheduler_shaped_slots(hass: HomeAssistant) -> None:

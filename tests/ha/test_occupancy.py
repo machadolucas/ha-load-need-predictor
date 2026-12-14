@@ -55,6 +55,25 @@ def test_home_seconds_empty():
     assert occ.home_seconds([], now - timedelta(hours=24), now) == 0.0
 
 
+def test_home_seconds_clips_changes_beyond_the_window():
+    end = dt_util.utcnow()
+    start = end - timedelta(hours=1)
+    states = [
+        State("person.a", "home", last_changed=start),
+        State("person.a", "not_home", last_changed=end + timedelta(hours=5)),
+    ]
+    assert occ.home_seconds(states, start, end) == 3600
+
+
+async def test_missing_first_hours_do_not_count_as_away(hass):
+    start = dt_util.utcnow() - timedelta(hours=1)
+    history = {"person.a": [State("person.a", "home", last_changed=start)]}
+    instance = MagicMock()
+    instance.async_add_executor_job = AsyncMock(return_value=history)
+    with patch(_GET_INSTANCE, return_value=instance):
+        assert await occ.async_count_residents_home(hass, ["person.a"]) == 1
+
+
 def test_event_hours():
     base = dt_util.now()
     ev = {"start": base.isoformat(), "end": (base + timedelta(hours=4)).isoformat()}

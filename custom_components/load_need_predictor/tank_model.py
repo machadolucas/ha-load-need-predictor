@@ -396,6 +396,9 @@ class TankState:
     # Staleness is measured from here, not from the last read, so an HA restart
     # (whose downtime nobody observed) doesn't count as a meter outage.
     water_missing_since_iso: str = ""
+    # Estimated draw that has not been charged while waiting for the meter.
+    # None also identifies a pre-accumulator snapshot during a meter outage.
+    deferred_water_fallback_kwh: float | None = None
     version: str = TANK_VERSION
 
 
@@ -403,8 +406,9 @@ class TankState:
 class TickInputs:
     """Everything one tick needs, read by the tracker from ``hass.states``.
 
-    Cumulative counters may be ``None`` (sensor missing/unavailable). The
-    contactor/heating booleans are tri-state (``None`` when unknown — never
+    Cumulative counters may be ``None`` (sensor missing/unavailable); non-finite
+    readings are treated the same way. The contactor/heating booleans are
+    tri-state (``None`` when unknown — never
     treated as off, so a missing sensor can't spuriously anchor). The trailing
     ``e_*`` fields are the load model's current occupancy params, used only for
     the fallback draw estimate. ``rated_power_kw`` enables the display-only
@@ -931,7 +935,10 @@ def rebind_sources(state: TankState, energy_source: str, water_source: str) -> T
                 water_baseline_l=None,
                 water_baseline_iso="",
                 water_changed_iso="",
+                water_cadence_min=0.0,
+                water_missing_since_iso="",
                 pending_fallback_kwh=0.0,
+                deferred_water_fallback_kwh=None,
                 cycle_clean=False,
             )
     return replace(state, **updates) if updates else state
@@ -955,6 +962,7 @@ class _WaterTick:
     cadence_min: float
     pending_kwh: float
     missing_since_iso: str = ""
+    deferred_kwh: float | None = None
 
 
 def _resolve_draw(
@@ -977,17 +985,33 @@ def _resolve_draw(
     their own interval, and ordinary valid steps slower than the cadence (e.g.
     isolated small draws minutes apart) never raise it.
     """
-    fallback = fallback_draw_kwh(
+    fallback_per_minute = fallback_draw_kwh(
         inputs.e_base,
         inputs.e_draw_per_person,
         inputs.empty_house_factor,
         inputs.people_home,
         standby_w,
-        elapsed_min,
+        1.0,
     )
+    fallback = fallback_per_minute * elapsed_min
     reading = inputs.water_counter_l
     now_iso = inputs.now_iso
     cadence = state.water_cadence_min
+    deferred = state.deferred_water_fallback_kwh or 0.0
+    # An older snapshot can be mid-grace without an accrued estimate. Recover
+    # that unbilled span once. If it had already started using fallback, past
+    # intervals were charged even if their estimated draw was zero.
+    if (
+        state.deferred_water_fallback_kwh is None
+        and state.water_baseline_iso
+        and state.water_missing_since_iso
+        and _span_minutes(state.water_missing_since_iso, state.last_tick_iso, 0.0) * 60
+        < WATER_STALE_AFTER_S
+    ):
+        since_read = _span_minutes(state.water_baseline_iso, now_iso, elapsed_min)
+        deferred = max(
+            0.0, fallback_per_minute * (since_read - elapsed_min) - state.pending_fallback_kwh
+        )
     # The reading's own change time (meter-side), for the next delta's span.
     reading_changed_iso = inputs.water_changed_iso or now_iso
     if reading is not None and state.water_baseline_l is None:
@@ -1031,18 +1055,24 @@ def _resolve_draw(
                 # Impossible over the current span, plausible over the meter's own
                 # interval → it publishes in batches: learn that cadence.
                 cadence = max(cadence, own_span)
-        # Misread (negative or impossibly fast): fall back this tick, re-baseline,
-        # mark the cycle dirty, and drop the unreconcilable pending.
+        # A misread breaks reconciliation with the old baseline. Charge the
+        # estimate we were holding back and drop the already-charged pending.
         return _WaterTick(
-            fallback, "fallback", False, 0.0, reading, now_iso, reading_changed_iso, cadence, 0.0
+            fallback + deferred,
+            "fallback",
+            False,
+            0.0,
+            reading,
+            now_iso,
+            reading_changed_iso,
+            cadence,
+            0.0,
         )
     # No reading. A short gap is a blip — draw nothing and let the cumulative meter
-    # catch up; only fall back (and accumulate pending) once the meter has been
-    # *seen* missing for WATER_STALE_AFTER_S. A tick that follows an unobserved
-    # gap (HA was down) restarts that clock: nobody watched the meter meanwhile,
-    # and the cumulative reading reconciles the whole gap once it's back. Before
-    # v0.14.0 the first tick after a restart — which often runs before the MQTT
-    # meter is restored — fell back over the whole downtime and dirtied the cycle.
+    # catch up. Accrue each estimate at the occupancy and standby observed for
+    # that interval, but charge it only after the meter has been *seen* missing
+    # for WATER_STALE_AFTER_S. A restart restarts that clock without losing any
+    # unbilled estimate. The cumulative reading still supersedes it if it returns.
     unobserved_gap = inputs.elapsed_s >= WATER_STALE_AFTER_S
     missing_since = (
         state.water_missing_since_iso
@@ -1069,23 +1099,9 @@ def _resolve_draw(
             cadence,
             state.pending_fallback_kwh,
             missing_since,
+            deferred + fallback,
         )
-    if state.water_baseline_l is not None and state.water_baseline_iso:
-        # Stale with a baseline: the fallback covers everything since the last
-        # valid read, net of what it already charged — so the ticks spent waiting
-        # (and a restart's downtime) are charged once the wait gives up, instead
-        # of being lost if the meter never returns before the next anchor. When
-        # it does return, the metered delta is netted against all of it.
-        since_read = _span_minutes(state.water_baseline_iso, now_iso, elapsed_min)
-        owed = fallback_draw_kwh(
-            inputs.e_base,
-            inputs.e_draw_per_person,
-            inputs.empty_house_factor,
-            inputs.people_home,
-            standby_w,
-            since_read,
-        )
-        fallback = max(0.0, owed - state.pending_fallback_kwh)
+    fallback += deferred
     return _WaterTick(
         fallback,
         "fallback",
@@ -1097,6 +1113,7 @@ def _resolve_draw(
         cadence,
         state.pending_fallback_kwh + fallback,
         missing_since,
+        0.0,
     )
 
 
@@ -1114,6 +1131,16 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
     here, settled ``CUTOFF_SETTLE_S`` later, and then floors the display and
     control ledgers and may teach the learner.
     """
+    energy = inputs.energy_counter_kwh
+    water_reading = inputs.water_counter_l
+    energy_invalid = energy is not None and not math.isfinite(energy)
+    water_invalid = water_reading is not None and not math.isfinite(water_reading)
+    if energy_invalid or water_invalid:
+        inputs = replace(
+            inputs,
+            energy_counter_kwh=None if energy_invalid else energy,
+            water_counter_l=None if water_invalid else water_reading,
+        )
     capacity = capacity_kwh(params.volume_l, params.setpoint_c, params.cold_in_c)
     elapsed_min = max(0.0, inputs.elapsed_s) / 60.0
     bucket = daypart_bucket(_local_hour(inputs))
@@ -1216,6 +1243,7 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
         water_cadence_min=water.cadence_min,
         water_missing_since_iso=water.missing_since_iso,
         pending_fallback_kwh=water.pending_kwh,
+        deferred_water_fallback_kwh=water.deferred_kwh,
         last_tick_iso=inputs.now_iso,
         led_kwh_since_counter=led_since,
         last_ambient_c=ambient,
@@ -1290,6 +1318,7 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
             cutoff_pending_iso="",
             led_kwh_since_counter=0.0,
             pending_fallback_kwh=0.0,
+            deferred_water_fallback_kwh=None,
         )
         shown = 0.0
         sigma = SIGMA_MIN_KWH

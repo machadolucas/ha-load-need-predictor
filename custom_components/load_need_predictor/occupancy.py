@@ -87,10 +87,14 @@ def home_seconds(
     """
     present = {STATE_HOME, STATE_UNKNOWN, STATE_UNAVAILABLE} if unknown_is_home else {STATE_HOME}
     ordered = sorted(states, key=lambda s: s.last_changed)
+    # A partial history can begin hours into the window after a recorder
+    # outage. That uncovered prefix is just as unknown as a tracker outage.
     total = 0.0
+    if unknown_is_home and ordered:
+        total = max(0.0, (min(ordered[0].last_changed, end) - start).total_seconds())
     for i, state in enumerate(ordered):
         seg_start = max(state.last_changed, start)
-        seg_end = ordered[i + 1].last_changed if i + 1 < len(ordered) else end
+        seg_end = min(ordered[i + 1].last_changed, end) if i + 1 < len(ordered) else end
         if seg_end > seg_start and state.state in present:
             total += (seg_end - seg_start).total_seconds()
     return total

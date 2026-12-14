@@ -331,6 +331,9 @@ def test_real_price_slots_merges_lists_and_skips_garbage() -> None:
                 {"start": "2026-09-24T01:30:00+03:00"},  # no buy
                 _np_item("2026-09-24T01:45:00", None, 0.1),  # naive → ambiguous, skipped
                 _np_item("not a date", None, 0.1),
+                _np_item("2026-09-24T02:00:00+03:00", "bad", 0.1),
+                _np_item("2026-09-24T02:00:00+03:00", "2026-09-24T02:15:00", 0.1),
+                _np_item("2026-09-24T02:00:00+03:00", "2026-09-24T02:00:00+03:00", 0.1),
             ],
             "data_yesterday": "not a list",
         },
@@ -346,6 +349,17 @@ def test_real_price_slots_merges_lists_and_skips_garbage() -> None:
     assert rows[2][1] - rows[2][0] == _Q
     assert all(r[0].tzinfo == UTC for r in rows)
     assert real_price_slots(None) == []
+
+
+async def test_reuse_real_prices_until_state_changes(hass, freezer, wattcast):
+    with patch(f"{_MOD}.real_price_slots", wraps=real_price_slots) as parse:
+        _, fc, _ = await _setup(hass, freezer)
+        assert parse.call_count == 1
+        await fc.async_tick(force_rebuild=True)
+        assert parse.call_count == 1
+        hass.states.async_set("sensor.nordpool", "0.2", _nordpool_attrs())
+        await fc.async_tick(force_rebuild=True)
+        assert parse.call_count == 2
 
 
 def test_retail_pairs_match_by_start() -> None:
@@ -642,7 +656,7 @@ async def test_backoff_ladder(hass: HomeAssistant, freezer, wattcast):
     assert fc.fetched_at[sid] == now
 
 
-@pytest.mark.parametrize(("retry_after", "delay"), [(7200, 120), (60, 5)])
+@pytest.mark.parametrize(("retry_after", "delay"), [(7200, 120), (60, 5), (10**20, 7 * 24 * 60)])
 async def test_retry_after_honoured(hass: HomeAssistant, freezer, wattcast, retry_after, delay):
     # Retry-After wins when it is longer than the ladder step, never shorter.
     wattcast.return_value = WattcastFetch(None, "rate limited (HTTP 429)", retry_after)
@@ -1278,11 +1292,14 @@ async def test_outage_ages_expired_slots_out(hass: HomeAssistant, freezer, wattc
     assert fc.slots[sid][0]["start"] == _local_iso(_FC_START + 2 * _Q)
 
 
-async def test_settled_spot_slots_are_not_snapshotted(hass: HomeAssistant, freezer, wattcast):
+@pytest.mark.parametrize("local", [False, True])
+async def test_settled_spot_slots_are_not_snapshotted(
+    hass: HomeAssistant, freezer, wattcast, local
+):
     # The series entity lags at 03:00 local; the cached settled spot prices the
     # rest of today. Those near-truth slots must not become today's
     # "forecast" snapshot (it would flatter Wattcast's score).
-    entry, fc, sid = await _setup(hass, freezer)
+    entry, fc, sid = await _setup(hass, freezer, local=local)
     fc.log[sid] = []
     freezer.move_to(_KNOWN_START + timedelta(hours=2))
     hass.states.async_set(
@@ -1294,6 +1311,42 @@ async def test_settled_spot_slots_are_not_snapshotted(hass: HomeAssistant, freez
     today = [s for s in fc.slots[sid] if s["start"].startswith("2026-09-24")]
     assert len(today) == 84 and {s["src"] for s in today} == {"wattcast_known"}
     assert "2026-09-24" not in {e["date"] for e in fc.log[sid]}
+
+
+async def test_daily_error_uses_only_matching_hours(hass, freezer, wattcast):
+    _, fc, sid = await _setup(hass, freezer)
+    day = dt_util.start_of_local_day() - timedelta(days=1)
+    fc.log[sid] = [
+        _past_entry(
+            day,
+            predicted=0.1,
+            src="wattcast",
+            hourly={"wattcast": [None] + [0.1] * 23, "local": [0.5] + [0.1] * 23},
+            daily={"wattcast": 0.1, "local": 0.11667},
+        )
+    ]
+    rows = [(day + timedelta(hours=h), 0.1 if h else 0.5) for h in range(24)]
+    with patch(f"{_MOD}.async_hourly_price_rows", new=AsyncMock(return_value=rows)):
+        await fc.async_evaluate()
+    row = fc.log[sid][0]
+    assert row["daily_err"] == {"wattcast": 0.0, "local": 0.0}
+    assert row["actual"] == row["predicted"] == 0.1
+    assert row["abs_error"] == fc.data[sid].forecast_mae == 0
+
+
+@pytest.mark.parametrize("age", [8, 28])
+async def test_source_selection_requires_recent_paired_days(hass, freezer, wattcast, age):
+    _, fc, sid = await _setup(hass, freezer, local=True)
+    today = dt_util.start_of_local_day()
+    fc.log[sid] = [
+        _past_entry(today - timedelta(days=age + d), actual=0.1, scores={"local": 0.001})
+        for d in range(6, -1, -1)
+    ] + [
+        _past_entry(today - timedelta(days=d), actual=0.1, scores={"wattcast": 0.03})
+        for d in range(7, 0, -1)
+    ]
+    await fc.async_tick(force_rebuild=True)
+    assert fc.primary[sid] == "wattcast"
 
 
 async def test_evaluate_waits_for_the_25_hour_days_real_midnight(

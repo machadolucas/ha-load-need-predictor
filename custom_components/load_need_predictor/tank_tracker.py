@@ -87,6 +87,7 @@ from .tank_model import (
 )
 from .tank_model import soc as model_soc
 from .tank_observation import (
+    ObservationCache,
     ObservationInputs,
     advance_observation,
     record_feedback,
@@ -191,6 +192,7 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         # undecodable state): that one is a lost connection, not a power-off.
         self._appliance_lost_mid_run: set[str] = set()
         self._observation_started: set[str] = set()
+        self._observation_cache: dict[str, ObservationCache] = {}
         self._ticks = 0
         # Per-load "don't retry the boost push before" after a failed push
         # (in memory: a restart may retry at once, which is harmless).
@@ -326,7 +328,8 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
                     target_unit,
                 )
             return None
-        return converter.convert(value, unit, target_unit)
+        converted = converter.convert(value, unit, target_unit)
+        return converted if math.isfinite(converted) else None
 
     def _energy_kwh(self, entity_id: str | None) -> float | None:
         """Delivered-energy counter in kWh (Wh/MWh/J/… converted), or ``None``."""
@@ -503,7 +506,9 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         available_kwh = tick.capacity_kwh - tick.deficit_shown_kwh
         liters_40c = liters_at_temp(available_kwh, cfg.tank_cold_in_c)
         result = TankResult(
-            soc_pct=round(tick.soc * 100.0, 1),
+            # Rounding the saturation curve must not turn a near-full tank
+            # into an anchor. Reserve exactly 100% for the trip itself.
+            soc_pct=100.0 if tick.anchored else min(99.9, round(tick.soc * 100.0, 1)),
             deficit_kwh=tick.deficit_shown_kwh,
             deficit_raw_kwh=tick.state.deficit_kwh,
             uncertainty_kwh=tick.uncertainty_kwh,
@@ -723,11 +728,16 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         )
         self._load.tank_observations[sid] = updated
         self._observation_started.add(sid)
-        result.observation = summarize_observation(updated)
+        result.observation = summarize_observation(
+            updated, cache=self._observation_cache.setdefault(sid, ObservationCache())
+        )
         # Event/anchor transitions are promptly saved; active accumulators also
         # ride the existing periodic save and final unload flush.
+        events = updated.get("events", [])
+        previous_events = (saved or {}).get("events", [])
         return (
-            len(updated.get("events", [])) != len((saved or {}).get("events", []))
+            len(events) != len(previous_events)
+            or bool(events and events[-1]["id"] != previous_events[-1]["id"])
             or len(updated.get("appliance_observations", {}).get("runs", []))
             != len((saved or {}).get("appliance_observations", {}).get("runs", []))
             or updated.get("appliance_observations", {}).get("sequence")

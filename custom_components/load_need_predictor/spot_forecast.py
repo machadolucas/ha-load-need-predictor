@@ -29,7 +29,7 @@ the ISO strings the scheduler reads, so 23- and 25-hour days fall out naturally.
 from __future__ import annotations
 
 import math
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any
@@ -90,7 +90,7 @@ def _num(value: Any) -> float | None:
         return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return out if math.isfinite(out) else None
 
@@ -620,65 +620,122 @@ def build_slots(
     hourly Wattcast series fills all four quarters of each hour. ``variant``
     only picks which median is mapped (``"wattcast_raw"`` → ``p50_raw``).
     """
-    use_raw = variant == "wattcast_raw"
-    cover: dict[int, ForecastPoint] = {}
-    settled: dict[int, SpotPoint] = {}
-    step = 900
-    if wattcast is not None:
-        step = wattcast.slot_minutes * 60
-        cover = {_epoch(p.start): p for p in wattcast.forecast}
-        settled = {_epoch(p.start): p for p in wattcast.known}
+    horizon = prepare_horizon(
+        start=start,
+        end=end,
+        tz=tz,
+        wattcast=wattcast,
+        mapping=mapping,
+        local_daily=local_daily,
+        shape=shape,
+    )
+    return horizon.publish(variant, prefer_local=prefer_local)
 
-    def _wattcast(point: ForecastPoint, local: datetime) -> dict[str, Any]:
-        buy = mapping.apply(point.p50_raw if use_raw else point.p50, local)
-        # The mapping is monotone, but the raw median can sit outside the
-        # adjusted band; keep the invariant p10 ≤ buy ≤ p90 for consumers.
-        p10 = min(mapping.apply(point.p10, local), buy)
-        p90 = max(mapping.apply(point.p90, local), buy)
-        return {"buy": round(buy, 5), "p10": round(p10, 5), "p90": round(p90, 5), "src": "wattcast"}
 
-    def _local(local: datetime) -> dict[str, Any] | None:
-        value = _num(local_daily.get(local.date()))
-        if value is None:
-            return None
-        return {"buy": round(apply_shape(shape, value, local), 5), "src": "local"}
+@dataclass(slots=True)
+class _Quarter:
+    start: datetime
+    end: datetime
+    prices: dict[str, float]
+    band: tuple[float, float] | None = None
 
-    out: list[dict] = []
+
+@dataclass(slots=True)
+class PriceHorizon:
+    """One UTC traversal feeds both the public slots and per-source scoring."""
+
+    quarters: list[_Quarter]
+
+    def publish(self, variant: str, *, prefer_local: bool = False) -> list[dict]:
+        """Serialize only the winning quote for each quarter."""
+        out = []
+        wc = "wattcast_raw" if variant == "wattcast_raw" else "wattcast"
+        for q in self.quarters:
+            if "wattcast_known" in q.prices:
+                source = key = "wattcast_known"
+            elif wc in q.prices and not (prefer_local and "local" in q.prices):
+                key, source = wc, "wattcast"
+            else:
+                source = key = "local"
+            buy = q.prices[key]
+            slot = {
+                "start": q.start.isoformat(),
+                "end": q.end.isoformat(),
+                "buy": buy,
+                "src": source,
+            }
+            if source != "local" and q.band is not None:
+                # The raw median can sit outside the adjusted band.
+                slot.update(p10=min(q.band[0], buy), p90=max(q.band[1], buy))
+            out.append(slot)
+        return out
+
+    def vectors(self, tz: tzinfo) -> dict[str, dict[str, list[float | None]]]:
+        # A settled quarter contains only wattcast_known. It can therefore
+        # never leak into a later local-model snapshot when retail prices lag.
+        return {
+            src: vec
+            for src in SOURCES
+            if (
+                vec := hourly_vectors(
+                    (
+                        {"start": q.start, "buy": q.prices[src]}
+                        for q in self.quarters
+                        if src in q.prices
+                    ),
+                    tz,
+                )
+            )
+        }
+
+
+def prepare_horizon(
+    *,
+    start: datetime,
+    end: datetime,
+    tz: tzinfo,
+    wattcast: WattcastSeries | None,
+    mapping: RetailMapping,
+    local_daily: Mapping[date, float],
+    shape: Mapping[str, float] | None,
+) -> PriceHorizon:
+    """Price a quarter once per source. Only unsettled slots have alternatives."""
+    cover = {_epoch(p.start): p for p in wattcast.forecast} if wattcast else {}
+    settled = {_epoch(p.start): p for p in wattcast.known} if wattcast else {}
+    step = wattcast.slot_minutes * 60 if wattcast else 900
+    out = []
     t = _floor_quarter(_aware(start, tz))
     stop = _aware(end, tz).astimezone(UTC)
     while t < stop:
         local = t.astimezone(tz)
         epoch = _epoch(t)
         key = epoch - epoch % step
-        fields: dict[str, Any] | None = None
-        known = settled.get(key)
-        if known is not None:
+        prices = {}
+        band = None
+        if (known := settled.get(key)) is not None:
             buy = round(mapping.apply(known.eur_mwh, local), 5)
-            fields = {"buy": buy, "p10": buy, "p90": buy, "src": "wattcast_known"}
+            prices["wattcast_known"] = buy
+            band = (buy, buy)
         else:
-            point = cover.get(key)
-            if prefer_local:
-                fields = _local(local)
-                if fields is None and point is not None:
-                    fields = _wattcast(point, local)
-            else:
-                fields = _wattcast(point, local) if point is not None else _local(local)
-        if fields is not None:
-            out.append(
-                {
-                    "start": local.isoformat(),
-                    "end": (t + SLOT).astimezone(tz).isoformat(),
-                    **fields,
-                }
-            )
+            if (point := cover.get(key)) is not None:
+                prices["wattcast"] = round(mapping.apply(point.p50, local), 5)
+                prices["wattcast_raw"] = round(mapping.apply(point.p50_raw, local), 5)
+                band = (
+                    round(mapping.apply(point.p10, local), 5),
+                    round(mapping.apply(point.p90, local), 5),
+                )
+            if (value := _num(local_daily.get(local.date()))) is not None:
+                prices["local"] = round(apply_shape(shape, value, local), 5)
         t += SLOT
-    return out
+        if prices:
+            out.append(_Quarter(local, t.astimezone(tz), prices, band))
+    return PriceHorizon(out)
 
 
 # ── Scoring + source selection ───────────────────────────────────────────────
 
 
-def hourly_vectors(slots: Sequence[dict], tz: tzinfo) -> dict[str, list[float | None]]:
+def hourly_vectors(slots: Iterable[dict], tz: tzinfo) -> dict[str, list[float | None]]:
     """Local date ISO → 24 hourly mean buys (None for an hour with no slots).
 
     Indexing by local wall-clock hour makes a forecast and the realised prices
@@ -692,10 +749,10 @@ def hourly_vectors(slots: Sequence[dict], tz: tzinfo) -> dict[str, list[float | 
             continue
         buy = _num(slot.get("buy"))
         raw = slot.get("start")
-        if buy is None or not isinstance(raw, str):
+        if buy is None or not isinstance(raw, (str, datetime)):
             continue
         try:
-            dt = datetime.fromisoformat(raw)
+            dt = raw if isinstance(raw, datetime) else datetime.fromisoformat(raw)
         except ValueError:
             continue
         local = _aware(dt, tz).astimezone(tz)
@@ -727,29 +784,38 @@ def daily_mean(vec: Sequence[float | None]) -> float | None:
 
 
 def select_primary(
-    scores: Mapping[str, Sequence[float]],
+    scores: Mapping[str, Sequence[float | None]],
     *,
     available: Collection[str],
     window: int = 14,
     min_days: int = 7,
 ) -> str:
-    """The source with the lowest recent mean hourly MAE.
+    """Compare only shared recent dates, using None for missing daily scores.
 
-    Only sources that are available right now *and* have ``min_days`` of scores
-    compete (a two-day lucky streak shouldn't flip the published series). Ties
-    go to the earlier entry of ``SOURCES``. With no qualified source, prefer
-    the adjusted Wattcast forecast when present, else the local fallback.
+    The default source must also have evidence. Admit each additional source
+    only if all contenders still share at least min_days. Adjusted and raw
+    Wattcast have the same coverage, and a sparse local history cannot
+    disqualify their comparison. Source order breaks ties.
     """
-    order = {src: i for i, src in enumerate(SOURCES)}
-    best: tuple[float, int, str] | None = None
-    for src in available:
-        history = [v for v in scores.get(src) or () if _num(v) is not None]
-        if len(history) < min_days:
+    default = "wattcast" if "wattcast" in available else "local"
+    if default == "local":
+        return default
+    candidates: list[str] = []
+    common: set[int] = set()
+    for src in SOURCES:
+        if src not in available:
             continue
-        recent = history[-window:] if window > 0 else history
-        candidate = (sum(recent) / len(recent), order.get(src, len(order)), src)
-        if best is None or candidate < best:
-            best = candidate
-    if best is not None:
-        return best[2]
-    return "wattcast" if "wattcast" in available else "local"
+        history = scores.get(src, ())
+        days = {
+            i
+            for i, v in enumerate(reversed(history), 1)
+            if (window <= 0 or i <= window) and _num(v) is not None
+        }
+        paired = common & days if candidates else days
+        if len(paired) < min_days or not paired:
+            if src == default:
+                return default
+            continue
+        candidates.append(src)
+        common = paired
+    return min(candidates, key=lambda src: math.fsum(float(scores[src][-i]) for i in common))

@@ -67,6 +67,54 @@ async def test_diagnostics_structure_and_redaction(hass: HomeAssistant) -> None:
     assert load["config"]["name"] == "LVV"
 
 
+async def test_nested_tank_sources_are_redacted_without_mutation(hass):
+    from dataclasses import replace
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from custom_components.load_need_predictor.tank_model import initial_state
+
+    entry = await _setup(hass)
+    sid = next(iter(entry.subentries))
+    runtime = entry.runtime_data
+    runtime.load.tanks[sid] = replace(
+        initial_state(22),
+        energy_source="sensor.private_energy",
+        water_source="sensor.private_water",
+    )
+    warning = "Configured source binary_sensor.private_motion: state is unknown"
+    runtime.tank.data = {sid: SimpleNamespace(quality_warnings=[warning])}
+    stamp = datetime.now(UTC).isoformat()
+    devices = {"sensor.private_washer": {}, "binary_sensor.private_washer": {}}
+    runtime.load.tank_observations[sid] = {
+        "cycles": [{"end": stamp, "features": {"appliances": devices}}],
+        "appliance_observations": {
+            "runs": [
+                {
+                    "source": source,
+                    "end": stamp,
+                    "complete": False,
+                    "observed_interior_household_l": 0.0,
+                    "observed_interior_seconds": 0.0,
+                    "gross_household_l": 0.0,
+                    "interior_profile_usable": False,
+                    "household_flow_episodes": 0,
+                    "quality_flags": [],
+                }
+                for source in devices
+            ]
+        },
+    }
+    data = await async_get_config_entry_diagnostics(hass, entry)
+    assert "private_" not in json.dumps(data, cls=JSONEncoder)
+    obs = data["loads"][sid]["tank_observations"]
+    keys = obs["cycles"][0]["features"]["appliances"].keys()
+    assert len(keys) == 2
+    assert keys == obs["evaluation"]["appliance_refit"]["per_appliance"].keys()
+    assert "sensor.private_washer" in devices
+    assert runtime.tank.data[sid].quality_warnings == [warning]
+
+
 async def test_diagnostics_forecast_wattcast_section(
     hass: HomeAssistant, freezer, no_wattcast_network
 ) -> None:

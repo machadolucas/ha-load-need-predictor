@@ -69,14 +69,19 @@ predicted_min  = clamp( predicted_kWh / rated_kW × 60 , min , max )
 - **Predict + push** runs each afternoon (after tomorrow's prices publish): it
   builds the features, computes minutes (today's need plus any carried-over
   backlog — see *Catching up after a skipped day*), writes the Load Scheduler
-  target, and publishes its own `sensor.<load>_predicted_runtime`.
+  target, and publishes its own `sensor.<load>_predicted_runtime`. A target
+  with an explicit unit must use minutes (`min`) and report the requested value
+  when the service returns. Older unitless targets still use the service
+  acknowledgement. A failed write leaves the previous plan in place without
+  adding a new request to the backlog.
 - **Capture + log** runs late each evening: it reads the *actual* energy
   delivered over the **day ending at the capture time** from the recorder — up
   to the last 5-minute block already recorded, each capture starting exactly
   where the previous one ended (DST days included), so no hour is ever
   dropped or counted twice — completes the training row, updates
   the calibration gain (only from *clean* days — see below), and recomputes the
-  evaluation metrics.
+  evaluation metrics. A second capture on the same local date retries a missing
+  reading and skips a completed one.
 
 ### How the runtime is calculated (worked example)
 
@@ -255,7 +260,10 @@ temperature. That transition is the *only* moment the sensor reads 100 %:
   meter returns, so OCR dropouts neither stall nor double-count. Only an outage
   the running integration has *watched* for 15 min counts: right after an HA
   restart the meter is often not restored yet, and that downtime is reconciled
-  from the cumulative reading instead of being treated as an outage. A counter that
+  from the cumulative reading instead of being treated as an outage. While
+  waiting, the tracker saves each interval's estimate at the occupancy observed
+  then, so leaving home midway through a gap preserves the earlier draw.
+  A counter that
   is unavailable right at a trip, or whose entity you change in the load's
   settings, simply restarts from its next reading (that cycle isn't used for
   learning) — so neither can make the tank jump to full.
@@ -431,15 +439,21 @@ from the optional **price series entity** (a Nord Pool-shaped sensor with
 sensor's current value. Until enough pairs exist, the slope is seeded from the
 configured VAT.
 
+The local forecast refreshes hourly and at local midnight even if Wattcast is
+unavailable. If a refresh produces no local prices, remaining predictions can
+stay in memory for up to three hours from the last successful refresh.
+
 **Scoring.** Before real prices exist for a day, each rebuild snapshots that
 day's per-hour forecast from every source: `wattcast`, `wattcast_raw` (Wattcast
 without its LLM adjustments) and `local`. The nightly capture job then scores
 each snapshot against the realised hourly prices. A day is scored only after its
 local midnight has passed and when at least 20 of its hours have recorded
-prices. A day that still can't be scored a week later is skipped for good. `mae_by_source` shows the
-last-30-day hourly and daily MAE for each source. Once every source has at least
-7 scored days, the one with the lowest recent hourly MAE becomes the published
-**primary**; otherwise Wattcast is primary. The existing sensors report the
+prices. With hourly records, daily errors compare the same hours on both sides.
+Settled prices never enter the forecast snapshots. A day that still can't be
+scored a week later is skipped for good. `mae_by_source` shows hourly and daily
+MAE over the last 30 scored days. To challenge Wattcast as the **primary**,
+other sources must share at least 7 scored dates in the previous 14 local days.
+The lowest hourly MAE on those dates wins. The existing sensors report the
 primary's errors: `sensor.<name>_forecast_mae` (daily mean) and
 `_forecast_error`. A new sensor, `_forecast_hourly_mae`, reports its hourly
 MAE.
@@ -640,15 +654,11 @@ Copy `custom_components/load_need_predictor` into your Home Assistant
    entities are optional; they feed only the local fallback model. Then set
    `sensor.<name>_price_forecast` as the scheduler's `forecast_price_entity`.
 
-The predictor is resilient if the Load Scheduler isn't installed yet: it keeps
-predicting and publishing its sensor, and simply skips the push.
+If Load Scheduler is unavailable, the sensor retains the last successful target
+or shows a live estimate before the first success. `last_push_ok` records the
+outcome of the latest attempt for the configured target across restarts.
 
 ## Development
-
-Validation on 2026-11-14: 722 full-suite tests passed with 97.29% coverage;
-412 standalone prediction/price/tank tests passed without Home Assistant.
-Ruff lint and formatting passed. Runtime files, installed v0.15.2, and
-shadow-only behavior are unchanged.
 
 Prediction, price and tank-model tests run independently of Home Assistant.
 The configuration-mapping tests live under `tests/ha/` because their constants
@@ -676,11 +686,15 @@ Home Assistant dependency** and is tested in isolation.
 See [`CLAUDE.md`](CLAUDE.md) for the architecture, the model contract, and the
 data findings behind the design.
 
+## Diagnostics and retention
+
+Shower event details stay in the local Home Assistant Store (and its backups).
+Downloaded diagnostics include aggregate feedback and anchor-cycle evaluation.
+They omit individual shower timestamps and ratings, redact meter identifiers
+and replace appliance entity IDs with consistent labels within each download.
+The 90-day retention is enforced during
+tracking and normal load/save operations even if tank tracking is disabled.
+
 ## License
 
 MIT © Lucas Machado
-
-Shower event details stay in the local Home Assistant Store (and its backups).
-Downloaded diagnostics expose aggregate feedback and anchor-cycle evaluation, not
-individual shower timestamps or ratings. The 90-day retention is enforced during
-tracking and normal load/save operations even if tank tracking is disabled.

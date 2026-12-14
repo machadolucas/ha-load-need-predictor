@@ -26,6 +26,14 @@ def _window():
     return end - timedelta(hours=24), end
 
 
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), "-inf", "invalid", True])
+async def test_invalid_statistic_is_missing(hass, bad):
+    instance = MagicMock()
+    instance.async_add_executor_job = AsyncMock(return_value={"change": bad})
+    with patch(_GET_INSTANCE, return_value=instance):
+        assert await async_daily_delivered_kwh(hass, "sensor.energy", *_window()) is None
+
+
 async def test_none_when_recorder_not_set_up(hass: HomeAssistant) -> None:
     # No recorder in this test → get_instance raises KeyError → graceful None.
     result = await async_daily_delivered_kwh(hass, "sensor.e", *_window())
@@ -139,6 +147,16 @@ async def test_commanded_none_when_no_history(hass: HomeAssistant) -> None:
     with patch(_GET_INSTANCE, return_value=instance):
         result = await async_commanded_minutes(hass, "switch.x", start, start + timedelta(hours=1))
     assert result is None
+
+
+async def test_all_unknown_switch_history_is_not_a_measured_zero(hass):
+    start, end = _window()
+    instance = MagicMock()
+    instance.async_add_executor_job = AsyncMock(
+        return_value={"switch.x": [State("switch.x", "unavailable", last_changed=start)]}
+    )
+    with patch(_GET_INSTANCE, return_value=instance):
+        assert await async_commanded_minutes(hass, "switch.x", start, end) is None
 
 
 # ── capture_window (deterministic, compiled, contiguous, DST-safe) ─────────────

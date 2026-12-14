@@ -56,11 +56,31 @@ def _observation_diagnostics(saved: dict | None) -> dict | None:
     summary.pop("recent_showers", None)
     summary.pop("appliance_runs", None)
     summary.pop("appliance_profiles", None)
+    # Appliance entity ids also appear as *keys* in historic cycle features
+    # and per-source fit statistics, including sources no longer configured.
+    # Keep their correspondence within this download without exposing ids.
+    aliases: dict[str, str] = {}
+
+    def anonymize(values: dict) -> dict:
+        return {
+            aliases.setdefault(source, f"appliance_{len(aliases) + 1}"): value
+            for source, value in values.items()
+        }
+
+    refit = summary["evaluation"]["appliance_refit"]
+    refit["per_appliance"] = anonymize(refit["per_appliance"])
+    cycles = []
+    for row in saved.get("cycles", []):
+        features = row.get("features")
+        if isinstance(features, dict) and isinstance(features.get("appliances"), dict):
+            features = {**features, "appliances": anonymize(features["appliances"])}
+            row = {**row, "features": features}
+        cycles.append(row)
     # Cycle boundaries are thermostat anchors, not individual shower times.
     return {
         **summary,
         "source_signature": saved.get("source_signature"),
-        "cycles": saved.get("cycles", []),
+        "cycles": cycles,
     }
 
 
@@ -90,9 +110,23 @@ async def async_get_config_entry_diagnostics(
             "config": async_redact_data(vars(cfg), _REDACT),
             "model": model_to_dict(load.model_for(subentry_id)),
             "result": vars(result) if result else None,
-            "tank": tank_to_dict(load.tanks[subentry_id]) if subentry_id in load.tanks else None,
+            "tank": (
+                async_redact_data(
+                    tank_to_dict(load.tanks[subentry_id]), {"energy_source", "water_source"}
+                )
+                if subentry_id in load.tanks
+                else None
+            ),
             "tank_result": (
-                {key: value for key, value in vars(tr).items() if key != "observation"}
+                {
+                    **{key: value for key, value in vars(tr).items() if key != "observation"},
+                    "quality_warnings": [
+                        warning.partition(": ")[2]
+                        if warning.startswith("Configured source ")
+                        else warning
+                        for warning in tr.quality_warnings
+                    ],
+                }
                 if tr
                 else None
             ),

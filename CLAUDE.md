@@ -110,7 +110,8 @@ are otherwise independent. The `ConfigSubentry` API is relatively new; the
 - **Two sources, one series.** Wattcast (`wattcast.eu`, free/key-less, server-side
   gradient-boosted trees + Open-Meteo weather + LLM outage adjustments; ≈ 7 days,
   15-min, p10/p50/p90 spot €/MWh ex-VAT) is primary; the local ridge (below) is the
-  fallback beyond Wattcast's coverage / before a first fetch. `build_slots` picks the
+  fallback beyond Wattcast's coverage / before a first fetch. `prepare_horizon`
+  prices all sources once, then `PriceHorizon.publish` picks the
   source **per slot**: Wattcast's cached *settled* spot first (where the real-price
   entity lags it — mapped to retail, `p10 = p90 = buy`, `src: "wattcast_known"`,
   never snapshotted/scored), then the primary, then the other forecast source
@@ -183,8 +184,13 @@ are otherwise independent. The `ConfigSubentry` API is relatively new; the
   back to that exact day's daily mean (LTS `start` is epoch **seconds**; never a
   neighbouring day). Still unscorable `EVAL_GIVE_UP_DAYS` (7) after it ended → marked
   `unscorable` and skipped, so nights don't re-query it forever. `select_primary` picks
-  the lowest trailing-14-day hourly MAE once each source has ≥ 7 scored days, else
-  Wattcast. Wattcast's own published live MAE (FI, 2026-09): ~29 €/MWh D+1 → ~41 D+6.
+  the lowest hourly MAE on ≥ 7 dates shared by the contenders in the previous
+  14 calendar days. Leave missing dates in the vectors. A sparse local history
+  must not prevent comparison of raw and adjusted Wattcast. Daily errors use
+  the intersection of predicted and observed hours when both vectors exist.
+- The five-minute tick refreshes local inputs hourly and at local midnight,
+  independently of Wattcast. A failed refresh can reuse live in-memory prices
+  for up to three hours. Unload waits for in-flight work before the final save.
 - Big attributes are `_unrecorded_attributes` (≫ the recorder's 16 KB cap).
 - Forecast *price/opportunity, not demand*: treat the tank as a buffer and let
   the scheduler shift discretionary heating into the forecast-cheap window; the
@@ -285,7 +291,9 @@ are otherwise independent. The `ConfigSubentry` API is relatively new; the
   fresh) and builds a live snapshot only for a load with no cache. So a
   capture's gain step, a restart or an unrelated reload can't show a target
   the scheduler never got, and a predict doesn't query history/calendar/stats
-  twice.
+  twice. Store the last attempt separately in `last_push`, keyed by target.
+  A failed write cannot open a debt cycle or overwrite today's successful row.
+  A completed capture is final for that local date. Missing energy can be retried.
 - **Coordinator contract**: `async_predict_and_push` returns True iff every
   attempted push succeeded (vacuously True for publish-only loads; a load that
   raised counts as failed). Predict and capture share one `asyncio.Lock`
@@ -353,9 +361,10 @@ are otherwise independent. The `ConfigSubentry` API is relatively new; the
   a restart often runs before the MQTT meter is restored; it used to fall back
   over the whole downtime and dirty the cycle, so a later anchor learned nothing
   (that's what dirtied the 2026-10-26→28 cycle). The cumulative reading
-  reconciles the gap when it returns. If the wait gives up, the fallback charges
-  the whole span since the last valid read, net of `pending_fallback_kwh`, so a
-  meter that never returns before the next anchor doesn't lose its downtime.
+  reconciles the gap when it returns. `deferred_water_fallback_kwh` accumulates
+  the uncharged intervals at their original occupancy rates. On timeout, charge
+  the deferred amount once and add it to `pending_fallback_kwh` for reconciliation.
+  Preserve zero as distinct from an older snapshot that lacks the deferred field.
   The outdoor temperature is held across a dropout for at most `AMBIENT_HOLD_H`
   (6 h, `last_ambient_iso`), so a removed sensor stops driving the cold term.
 - **Counter gaps across an anchor**: a counter that is unavailable *on* the
@@ -633,7 +642,8 @@ A release is the **version bump + commit on `main` + push + a GitHub release** �
 all four. HACS reads the version from `manifest.json` **and** picks up GitHub
 releases, so both must move together.
 
-1. Bump `"version"` in `custom_components/load_need_predictor/manifest.json`
+1. Bump `"version"` in `custom_components/load_need_predictor/manifest.json`,
+   `pyproject.toml` and the local project entry in `uv.lock`
    (SemVer: **minor** for a feature — the 0.3.0/0.4.0/0.5.0/0.6.0 line — **patch**
    for a fix/tweak — 0.2.2/0.5.1/0.5.2).
 2. Commit **directly to `main`** (every prior release is a direct main commit, not

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.15.3 — 2026-12-14
+
+- Check scheduler targets before writing and verify the resulting value on
+  minute-based targets. A failed write preserves the last successful plan and
+  cannot add an unissued request to the backlog. Repeated daily captures no
+  longer train the model twice.
+- Account for changes in occupancy during water-meter outages, reject invalid
+  readings and reserve 100% tank charge for a confirmed thermostat trip.
+- Refresh the local forecast hourly and at midnight, including during Wattcast
+  outages. Score matching hours, exclude settled prices from forecasts and
+  compare sources on recent dates they share.
+- Reuse parsed price data, calculate all forecast alternatives in one pass and
+  avoid copying history or repeating unchanged appliance fits every minute.
+- Remove meter and appliance entity IDs from downloaded diagnostics, including
+  historical records and source warnings.
+
+Existing configuration and learned data carry over. Appliance deductions and
+comfort feedback remain observation-only.
+
 ## 0.15.2 — 2026-11-11
 
 - Declare the optional Lovelace dependency used for dashboard resource registration.

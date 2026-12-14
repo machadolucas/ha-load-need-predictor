@@ -171,11 +171,13 @@ def _problem(hass: HomeAssistant, source: _Source) -> str | None:
 
 def source_health_warnings(hass: HomeAssistant, cfg: LoadConfig) -> list[str]:
     """Immediate per-source warnings, independent of event classification."""
-    return [
-        f"Configured source {source.entity_id}: {problem}"
-        for source in _sources(cfg)
-        if (problem := _problem(hass, source)) is not None
-    ]
+    return list(
+        dict.fromkeys(
+            f"Configured source {source.entity_id}: {problem}"
+            for source in _sources(cfg)
+            if (problem := _problem(hass, source)) is not None
+        )
+    )
 
 
 def _issue_id(entry_id: str, sid: str, source: _Source) -> str:

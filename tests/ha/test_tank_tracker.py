@@ -219,6 +219,26 @@ async def test_unavailable_heating_never_anchors(hass: HomeAssistant, freezer) -
     assert r.calibrated is False
 
 
+async def test_near_full_sensor_keeps_the_anchor_distinguishable(hass: HomeAssistant, freezer):
+    entry = await _setup(hass)
+    tracker, coord = entry.runtime_data.tank, entry.runtime_data.load
+    sid = _tank_sid(entry)
+    entity_id = _sensor_id(hass, sid, "tank_soc")
+    coord.tanks[sid] = replace(
+        initial_state(_CAPACITY),
+        last_tick_iso=dt_util.utcnow().isoformat(),
+        cycle_unclamped_kwh=-0.5,
+    )
+    hass.states.async_set(_SWITCH, "on")
+    hass.states.async_set(_LED, "on")
+    freezer.tick(timedelta(minutes=1))
+    await tracker.async_tick()
+
+    assert tracker.data[sid].last_full is None
+    assert tracker.data[sid].soc_pct == 99.9
+    assert float(hass.states.get(entity_id).state) == 99.9
+
+
 # 4 ─ a stale meter falls back to the occupancy estimate ──────────────────────
 
 
@@ -479,6 +499,40 @@ async def test_water_units_converted_liters_and_gallons(hass: HomeAssistant) -> 
     assert tracker._water_liters(_WATER) == pytest.approx(1234.0)
     hass.states.async_set(_WATER, "10", {"unit_of_measurement": "gal"})
     assert tracker._water_liters(_WATER) == pytest.approx(37.854, abs=0.01)
+    hass.states.async_set(_WATER, "1e308", {"unit_of_measurement": "m³"})
+    assert tracker._water_liters(_WATER) is None  # Conversion itself can overflow.
+
+
+@pytest.mark.parametrize("bad_reading", ["nan", "inf", "-inf"])
+async def test_nonfinite_counters_wait_for_the_next_valid_reading(
+    hass: HomeAssistant, freezer, bad_reading: str
+) -> None:
+    liters = {"unit_of_measurement": "L"}
+    hass.states.async_set(_ENERGY, "100", _KWH)
+    hass.states.async_set(_WATER, "1000", liters)
+    entry = await _setup(hass)
+    tracker, coord = entry.runtime_data.tank, entry.runtime_data.load
+    sid = _tank_sid(entry)
+
+    hass.states.async_set(_ENERGY, bad_reading, _KWH)
+    hass.states.async_set(_WATER, bad_reading, liters)
+    freezer.tick(timedelta(minutes=1))
+    await tracker.async_tick()
+
+    missed = coord.tanks[sid]
+    assert missed.energy_baseline_kwh == 100
+    assert missed.water_baseline_l == 1000
+    assert tracker.data[sid].draw_source == "none"
+    assert "Heating energy counter unavailable" in tracker.data[sid].quality_warnings
+    assert "Water counter unavailable" in tracker.data[sid].quality_warnings
+
+    hass.states.async_set(_ENERGY, "100.5", _KWH)
+    hass.states.async_set(_WATER, "1004", liters)
+    freezer.tick(timedelta(minutes=1))
+    await tracker.async_tick()
+
+    assert coord.tanks[sid].cycle_energy_in_kwh == pytest.approx(0.5)
+    assert coord.tanks[sid].cycle_liters == pytest.approx(4.0)
 
 
 async def test_unknown_unit_reads_unavailable_and_logs_once(
@@ -787,6 +841,43 @@ async def test_shadow_observations_never_change_control_and_feedback_survives_re
         next(e for e in restored["events"] if e["id"] == event["id"])["feedback"]
         == "not_warm_enough"
     )
+
+
+async def test_new_shower_requests_persistence_at_the_event_cap(hass: HomeAssistant, freezer):
+    motion = "binary_sensor.shower"
+    humidity = "sensor.humidity"
+    liters = {"unit_of_measurement": "L"}
+    water = 1000
+    hass.states.async_set(_ENERGY, "100", _KWH)
+    hass.states.async_set(_WATER, str(water), liters)
+    hass.states.async_set(motion, "off")
+    hass.states.async_set(humidity, "40", {"unit_of_measurement": "%"})
+    entry = await _setup(
+        hass, [{**_TANK_LOAD, "shower_motion_entity": motion, "shower_humidity_entity": humidity}]
+    )
+    tracker, coord = entry.runtime_data.tank, entry.runtime_data.load
+    sid = _tank_sid(entry)
+    tracker.async_shutdown_ticker()
+
+    with patch("custom_components.load_need_predictor.tank_observation.MAX_EVENTS", 1):
+        for minute in range(1, 13):
+            freezer.tick(timedelta(minutes=1))
+            flowing = 4 <= minute <= 6 or 9 <= minute <= 11
+            hass.states.async_set(motion, "on" if flowing else "off")
+            hass.states.async_set(humidity, "45" if flowing else "40", {"unit_of_measurement": "%"})
+            if flowing:
+                water += 10
+                hass.states.async_set(_WATER, str(water), liters)
+            await tracker.async_tick()
+
+        [earlier] = coord.tank_observations[sid]["events"]
+        tracker._ticks = 0  # Isolate event completion from the periodic save.
+        with patch.object(coord, "async_persist") as persist:
+            freezer.tick(timedelta(minutes=1))
+            await tracker.async_tick()
+        [latest] = coord.tank_observations[sid]["events"]
+        assert latest["id"] != earlier["id"]
+        persist.assert_called_once_with()
 
 
 async def test_short_motion_pulse_between_ticks_is_observed(hass: HomeAssistant, freezer) -> None:

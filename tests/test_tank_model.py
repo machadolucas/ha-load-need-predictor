@@ -1591,6 +1591,80 @@ def test_an_unobserved_gap_restarts_the_missing_clock():
     assert res.state.water_missing_since_iso == _iso(0)
 
 
+def test_stale_water_fallback_prices_only_the_current_tick_after_grace():
+    state = _restart_state(water_baseline_iso=_iso(0), last_tick_iso=_iso(0), standby_w=114.0)
+    for minute in range(1, 17):
+        result = tank.apply_tick(state, PARAMS, _inputs(now_iso=_iso(minute), people_home=0))
+        state = result.state
+    assert result.draw_source == "fallback"
+    assert state.pending_fallback_kwh == 0.0
+
+    pending = 0.0
+    for minute, people in enumerate((2, 1, 0, 1), start=17):
+        result = tank.apply_tick(state, PARAMS, _inputs(now_iso=_iso(minute), people_home=people))
+        expected = tank.fallback_draw_kwh(3.0, 2.2, 0.4, people, 114.0, 1.0)
+        pending += expected
+        assert result.draw_kwh == pytest.approx(expected)
+        assert result.state.pending_fallback_kwh == pytest.approx(pending)
+        state = result.state
+
+    returned = tank.apply_tick(state, PARAMS, _inputs(now_iso=_iso(21), water_counter_l=2040.0))
+    metered = tank.draw_kwh_from_liters(40.0, 0.25, 75.0, 12.0)
+    assert returned.draw_kwh == pytest.approx(metered - pending)
+    assert returned.state.pending_fallback_kwh == 0.0
+    assert returned.state.deferred_water_fallback_kwh is None
+
+
+def test_restart_grace_keeps_unbilled_estimates_at_their_original_rate():
+    state = _restart_state(water_baseline_iso=_iso(-31), last_tick_iso=_iso(-31), standby_w=114.0)
+    before_restart = tank.apply_tick(state, PARAMS, _inputs(now_iso=_iso(-30), people_home=1))
+    earlier = tank.fallback_draw_kwh(3.0, 2.2, 0.4, 1, 114.0, 1.0)
+    assert before_restart.draw_source == "none"
+    assert before_restart.state.deferred_water_fallback_kwh == pytest.approx(earlier)
+
+    restarted = tank.apply_tick(
+        before_restart.state, PARAMS, _inputs(now_iso=_iso(), elapsed_s=1800, people_home=2)
+    )
+    downtime = tank.fallback_draw_kwh(3.0, 2.2, 0.4, 2, 114.0, 30.0)
+    assert restarted.draw_source == "none"
+    assert restarted.state.water_missing_since_iso == _iso()
+    assert restarted.state.deferred_water_fallback_kwh == pytest.approx(earlier + downtime)
+
+    state = restarted.state
+    for minute in range(1, 16):
+        result = tank.apply_tick(state, PARAMS, _inputs(now_iso=_iso(minute), people_home=0))
+        state = result.state
+    assert result.draw_source == "fallback"
+    # Empty house contributes zero over the new grace period, but must not
+    # erase the estimate which earlier occupied ticks had accrued.
+    assert result.draw_kwh == pytest.approx(earlier + downtime)
+    assert state.pending_fallback_kwh == pytest.approx(earlier + downtime)
+    assert state.deferred_water_fallback_kwh == 0.0
+
+
+@pytest.mark.parametrize("bad_reading", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_counter_tick_does_not_replace_baselines(bad_reading):
+    state = _restart_state(water_baseline_iso=_iso(-1), last_tick_iso=_iso(-1))
+    invalid = tank.apply_tick(
+        state,
+        PARAMS,
+        _inputs(energy_counter_kwh=bad_reading, water_counter_l=bad_reading),
+    )
+    assert invalid.draw_source == "none"
+    assert invalid.energy_in_kwh == 0
+    assert invalid.state.energy_baseline_kwh == 1000.0
+    assert invalid.state.water_baseline_l == 2000.0
+    assert invalid.state.cycle_clean
+
+    returned = tank.apply_tick(
+        invalid.state,
+        PARAMS,
+        _inputs(now_iso=_iso(1), energy_counter_kwh=1000.5, water_counter_l=2004.0),
+    )
+    assert returned.energy_in_kwh == pytest.approx(0.5)
+    assert returned.draw_kwh == pytest.approx(tank.draw_kwh_from_liters(4, 0.25, 75, 12))
+
+
 # ── cold-weather standing loss (v0.14.0) ──────────────────────────────────────
 
 
@@ -2394,12 +2468,26 @@ def test_rebind_sources_rebaselines_a_changed_entity():
 
 
 def test_rebind_sources_water_change_and_unchanged_noop():
-    st = _state(water_baseline_l=1000.0, water_source="sensor.water", pending_fallback_kwh=0.2)
+    st = _state(
+        water_baseline_l=1000.0,
+        water_source="sensor.water",
+        water_cadence_min=10.0,
+        water_missing_since_iso=_iso(-5),
+        pending_fallback_kwh=0.2,
+        deferred_water_fallback_kwh=0.3,
+    )
     assert tank.rebind_sources(st, "", "sensor.water") is st  # nothing changed
     out = tank.rebind_sources(st, "", "sensor.water_new")
     assert out.water_baseline_l is None
+    assert out.water_cadence_min == 0.0
+    assert out.water_missing_since_iso == ""
     assert out.pending_fallback_kwh == 0.0
+    assert out.deferred_water_fallback_kwh is None
     assert out.cycle_clean is False
+    seeded = _meter_tick(out, 0, 2000.0, 0).state
+    idle = _meter_tick(seeded, 9, 2000.0, 0).state
+    burst = _meter_tick(idle, 10, 2020.0, 10)
+    assert burst.state.cycle_liters == pytest.approx(8.0)
 
 
 def test_rebind_sources_adopts_when_nothing_was_recorded():

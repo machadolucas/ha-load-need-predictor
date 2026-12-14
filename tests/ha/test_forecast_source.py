@@ -71,6 +71,7 @@ async def test_wind_canonical_forecast_skips_malformed_entries(hass: HomeAssista
                 {"end": "2026-06-18T02:00:00+00:00", "value": 3000.0},  # missing start
                 {"start": "not-a-date", "value": 3000.0},  # unparseable date
                 {"start": "2026-06-18T03:00:00+00:00", "value": "not-a-number"},  # bad value
+                {"start": "2026-06-18T04:00:00+00:00", "value": "nan"},
                 "not-a-dict",  # wrong shape entirely
             ],
         },
@@ -128,6 +129,8 @@ async def test_daily_temp_forecast(hass: HomeAssistant) -> None:
                 "forecast": [
                     {"datetime": "2026-06-18T00:00:00+00:00", "temperature": 5, "templow": -5},
                     {"datetime": "2026-06-19T00:00:00+00:00", "temperature": 10},
+                    {"datetime": "2026-06-20T00:00:00+00:00", "temperature": "nan"},
+                    {"datetime": "2026-06-21T00:00:00+00:00", "temperature": 5, "templow": "inf"},
                 ]
             }
         }
@@ -141,6 +144,7 @@ async def test_daily_temp_forecast(hass: HomeAssistant) -> None:
     d2 = dt_util.as_local(dt_util.parse_datetime("2026-06-19T00:00:00+00:00")).date()
     assert out[d1] == 0.0  # (5 + -5)/2
     assert out[d2] == 10.0  # no templow → high only
+    assert len(out) == 2
 
 
 async def test_daily_temp_forecast_handles_missing_entity(hass: HomeAssistant) -> None:
@@ -156,14 +160,27 @@ async def test_fit_rows_aligns_and_normalises_wind(hass: HomeAssistant) -> None:
                 {"start": 1000, "mean": 0.10},
                 {"start": 2000, "mean": 0.20},
                 {"start": 3000, "mean": 0.30},  # no temp/wind that day → dropped
+                {"start": 4000, "mean": "nan"},
             ],
-            "sensor.temp": [{"start": 1000, "mean": -10.0}, {"start": 2000, "mean": 5.0}],
-            "sensor.wind": [{"start": 1000, "mean": 2000.0}, {"start": 2000, "mean": 3000.0}],
+            "sensor.temp": [
+                {"start": 1000, "mean": -10.0},
+                {"start": 2000, "mean": 5.0},
+                {"start": 4000, "mean": 6.0},
+            ],
+            "sensor.wind": [
+                {"start": 1000, "mean": 2000.0},
+                {"start": 2000, "mean": 3000.0},
+                {"start": 4000, "mean": 4000.0},
+            ],
         }
     )
     with patch(_GET_INSTANCE, return_value=instance):
         rows = await fs.async_fit_rows(hass, "sensor.price", "sensor.temp", "sensor.wind", days=365)
-    # wind MW → GW (÷1000); only the two aligned days survive.
+    # The current partial day is excluded, even when the daily job runs before midnight.
+    args = instance.async_add_executor_job.await_args.args
+    assert args[3] == dt_util.start_of_local_day()
+    assert args[2] == args[3] - timedelta(days=365)
+    # Wind MW → GW (÷1000); only the two aligned days with finite readings survive.
     assert sorted(rows) == [(-10.0, 2.0, 0.10), (5.0, 3.0, 0.20)]
 
 
@@ -218,6 +235,7 @@ async def test_hourly_rows_read_epoch_seconds(hass: HomeAssistant) -> None:
                 {"start": when.timestamp(), "mean": 0.1},
                 {"start": when + timedelta(hours=1), "mean": 0.2},  # datetime tolerated
                 {"start": when.timestamp(), "mean": None},
+                {"start": when + timedelta(hours=2), "mean": "inf"},
             ]
         }
     )

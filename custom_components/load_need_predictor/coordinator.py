@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from dataclasses import dataclass, replace
 from datetime import date as date_cls
 from datetime import datetime, timedelta
@@ -178,14 +179,14 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         self.models: dict[str, ModelState] = {}
         self.training: dict[str, list[dict]] = {}
         self.eval_errors: dict[str, list[float]] = {}
-        self._push_ok: dict[str, bool] = {}
+        self._last_push: dict[str, tuple[str, bool]] = {}
         # Tank state-of-charge, mutated by the tank tracker but owned here so the
         # debounced snapshot doesn't drop it (see tank_tracker for the rationale).
         self.tanks: dict[str, TankState] = {}
         # Observation-only history must survive every snapshot without entering
         # either the demand model or the tank ledger used for heating control.
         self.tank_observations: dict[str, dict] = {}
-        # What each load last pushed (see PublishedTarget); in-memory only.
+        # What each load last pushed successfully (see PublishedTarget).
         self._published: dict[str, PublishedTarget] = {}
         # Serialises predict/capture (see the module docstring).
         self._lock = asyncio.Lock()
@@ -214,6 +215,15 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         for subentry_id, payload in data.items():
             published = PublishedTarget.from_dict(payload.get("published"))
             cfg = configs.get(subentry_id)
+            attempt = payload.get("last_push")
+            if (
+                cfg
+                and cfg.target_number_entity
+                and isinstance(attempt, dict)
+                and attempt.get("entity") == cfg.target_number_entity
+                and isinstance(attempt.get("ok"), bool)
+            ):
+                self._last_push[subentry_id] = (cfg.target_number_entity, attempt["ok"])
             if (
                 published is not None
                 and cfg is not None
@@ -229,6 +239,11 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
                 "model": model_to_dict(self.models.get(subentry_id, default_model_state())),
                 "training": self.training.get(subentry_id, []),
                 "eval": self.eval_errors.get(subentry_id, []),
+                **(
+                    {"last_push": {"entity": push[0], "ok": push[1]}}
+                    if (push := self._last_push.get(subentry_id))
+                    else {}
+                ),
                 # Additive: only present for loads with tank tracking enabled.
                 **(
                     {"tank": tank_to_dict(self.tanks[subentry_id])}
@@ -340,7 +355,8 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         if state is None or state.state in ("unknown", "unavailable"):
             return None
         try:
-            return float(state.state)
+            value = float(state.state)
+            return value if math.isfinite(value) else None
         except (TypeError, ValueError):
             return None
 
@@ -485,7 +501,17 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         # ``plan.minutes`` reflects the effective (possibly tank-overridden) deficit.
         plan = self._plan(cfg, state, features, deficit)
 
-        if cfg.controlled_switch_entity:
+        pushed = None
+        if target := cfg.target_number_entity:
+            pushed = await async_push_target(self.hass, target, plan.minutes)
+            self._last_push[subentry_id] = (target, pushed)
+            previous = self._published.get(subentry_id)
+            if not pushed and previous and previous.date == today:
+                # A failed re-plan must leave both the old ask and the
+                # observation it will be judged against in force.
+                return False
+
+        if cfg.controlled_switch_entity and pushed is not False:
             # Persist the open cycle from the *bookkept* deficit (not the tank
             # override) so the commanded-minutes backlog stays a valid fallback
             # and the clean-cycle gain gate reads an untouched deficit. A re-plan
@@ -500,12 +526,10 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
                 cycle_start_iso=state.cycle_start_iso if replan else now.isoformat(),
             )
 
-        ok = await async_push_target(self.hass, cfg.target_number_entity, plan.minutes)
-        self._push_ok[subentry_id] = ok
         # The cache is "what the scheduler holds": a failed push leaves the old
         # value in force (``last_push_ok`` shows the failure). A publish-only
         # load has no scheduler, so its computed plan *is* what it publishes.
-        if ok or not cfg.target_number_entity:
+        if pushed is not False:
             self._published[subentry_id] = replace(
                 plan, target_entity=cfg.target_number_entity, date=today
             )
@@ -515,12 +539,12 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
             features,
             state,
             need_minutes,
-            plan.minutes,
+            plan.minutes if pushed else None,
             deficit,
             deficit_source,
         )
         # A publish-only load (no target configured) attempted nothing to fail.
-        return ok or not cfg.target_number_entity
+        return pushed is not False
 
     async def _commanded_since(self, cfg: LoadConfig, start_iso: str, end) -> float | None:
         """Minutes the load's switch was on since ``start_iso`` (None if unknown).
@@ -552,6 +576,11 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
             today = dt_util.as_local(now).date().isoformat()
             for subentry_id, cfg in self.load_configs().items():
                 if not cfg.delivered_energy_entity:
+                    continue
+                # A repeated wall-clock job (DST or a schedule edit) must
+                # never train twice. Missing readings remain retryable.
+                row = self._row_for_date(self.training.get(subentry_id, []), today)
+                if row is not None and row.get("actual_kwh") is not None:
                     continue
                 try:
                     actual_kwh = await async_daily_delivered_kwh(
@@ -589,7 +618,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         features: FeatureVector,
         state: ModelState,
         need_minutes: int,
-        pushed_minutes: int,
+        pushed_minutes: int | None,
         deficit_minutes: float,
         deficit_source: str | None = None,
     ) -> None:
@@ -862,7 +891,9 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
             prediction_error_minutes=completed.get("abs_error_minutes") if completed else None,
             rolling_mae_minutes=round(rolling_mae(errors), 1) if errors else None,
             sample_count=state.sample_count,
-            last_push_ok=self._push_ok.get(subentry_id),
+            last_push_ok=self._last_push[subentry_id][1]
+            if subentry_id in self._last_push
+            else None,
             deficit_minutes=plan.deficit_minutes,
             rationale=plan.rationale,
         )

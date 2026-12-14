@@ -460,6 +460,62 @@ def test_appliances_unconfigured_do_not_claim_observations():
     )
 
 
+def test_unknown_to_running_is_not_a_measured_start():
+    state = appliance_tick(anchored=True, running=None)
+    state = appliance_tick(state, 1, running=True)
+    feature = state["cycle"]["features"]["appliances"]["washer"]
+    assert sum(feature["run_starts_by_bucket"]) == 0
+    assert not state["appliance_observations"]["active_runs"]["washer"]["complete"]
+
+
+def test_tick_does_not_mutate_active_or_completed_observations():
+    state = appliance_tick(anchored=True)
+    state = appliance_tick(state, 1, running=True, water_l=102.0)
+    state["events"] = shower()["events"]
+    before = copy.deepcopy(state)
+    updated = appliance_tick(state, 2, running=False, water_l=104.0, anchored=True)
+    assert state == before
+    assert updated["appliance_observations"]["runs"]
+    assert updated["cycles"]
+    event_id = state["events"][0]["id"]
+    observation.record_feedback(updated, event_id=event_id, report="comfortable", now_iso=iso(20))
+    assert state == before
+
+
+def test_observation_cache_tracks_evidence_and_live_fields(monkeypatch):
+    from unittest.mock import Mock
+
+    refit = Mock(wraps=observation._appliance_refit)
+    monkeypatch.setattr(observation, "_appliance_refit", refit)
+    cache = observation.ObservationCache()
+    state = refit_state()
+    first = observation.summarize_observation(state, cache=cache)
+    state = observation.prune_observation(state, iso(60 * 24 * 50))
+    state["latest"] = {"shown_deficit_kwh": 3.2}
+    second = observation.summarize_observation(state, cache=cache)
+    assert refit.call_count == 1
+    assert first["evaluation"] == second["evaluation"]
+    assert second["latest"] == state["latest"]
+    runs = state["appliance_observations"]["runs"]
+    runs[-1] = {**runs[-1], "complete": False}
+    updated = observation.summarize_observation(state, cache=cache)
+    assert updated["evaluation"]["appliance_refit"]["per_appliance"]["washer"]["n"] == 4
+    assert refit.call_count == 2
+    state["source_signature"] = "new"
+    assert (
+        observation.summarize_observation(state, cache=cache)["evaluation"]["eligible_cycles"] == 0
+    )
+    assert refit.call_count == 3
+    state = observation.prune_observation(state, iso(60 * 24 * 145))
+    assert (
+        observation.summarize_observation(state, cache=cache)["evaluation"]["appliance_refit"][
+            "per_appliance"
+        ]
+        == {}
+    )
+    assert refit.call_count == 4
+
+
 def test_run_profiles_keep_gross_interior_flow_and_separate_exploratory_bound():
     state = appliance_tick(anchored=True)
     state = appliance_tick(state, 1, running=True, water_l=102, baseline_draw_kwh=0.1)

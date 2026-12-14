@@ -156,6 +156,7 @@ def tank_to_dict(state: TankState) -> dict:
         "cycle_display_lift_kwh": state.cycle_display_lift_kwh,
         "cycle_cutoff_mark_kwh": state.cycle_cutoff_mark_kwh,
         "water_missing_since_iso": state.water_missing_since_iso,
+        "deferred_water_fallback_kwh": state.deferred_water_fallback_kwh,
         "version": state.version,
     }
 
@@ -236,6 +237,9 @@ def tank_from_dict(data: dict | None) -> TankState | None:
         cycle_cutoff_mark_kwh=_opt_float("cycle_cutoff_mark_kwh", defaults.cycle_cutoff_mark_kwh),
         water_missing_since_iso=str(
             data.get("water_missing_since_iso", defaults.water_missing_since_iso)
+        ),
+        deferred_water_fallback_kwh=_opt_float(
+            "deferred_water_fallback_kwh", defaults.deferred_water_fallback_kwh
         ),
         version=str(data.get("version", defaults.version)),
     )

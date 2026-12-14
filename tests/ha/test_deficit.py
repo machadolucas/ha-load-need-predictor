@@ -478,6 +478,36 @@ async def test_failed_push_keeps_previous_published_target(hass: HomeAssistant) 
     assert len(calls) == 1
     assert coord.data[sid].predicted_minutes == 150  # still what the scheduler holds
     assert coord.data[sid].last_push_ok is False
+    assert coord.training[sid][-1]["pushed_minutes"] == 150
+    assert coord.models[sid].pending_owed_minutes == pytest.approx(148.0)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert entry.runtime_data.load.data[sid].last_push_ok is False
+
+
+async def test_publish_only_is_not_a_failed_push(hass: HomeAssistant) -> None:
+    data = {k: v for k, v in _LOAD_DATA.items() if k != "target_number_entity"}
+    entry, coord = await _setup(hass, data)
+    sid = next(iter(coord.load_configs()))
+    assert await coord.async_predict_and_push()
+    assert coord.data[sid].last_push_ok is None
+    assert coord.training[sid][-1]["pushed_minutes"] is None
+
+
+async def test_failed_first_push_keeps_prediction_but_no_fictitious_cycle(hass):
+    entry, coord = await _setup(hass)
+    sid = next(iter(coord.load_configs()))
+    hass.states.async_set("number.lvv_target", "unavailable")
+    assert not await coord.async_predict_and_push()
+    row = coord.training[sid][-1]
+    assert row["predicted_minutes"] == 150
+    assert row["pushed_minutes"] is None
+    assert coord.models[sid].pending_owed_minutes == 0
+    assert coord.data[sid].last_push_ok is False
+    hass.states.async_set("number.lvv_target", "0")
+    async_mock_service(hass, "number", "set_value")
+    assert await coord.async_predict_and_push()
+    assert coord.training[sid][-1]["pushed_minutes"] == 150
+    assert len(coord.training[sid]) == 1
 
 
 async def test_publish_only_load_publishes_its_plan(hass: HomeAssistant) -> None:

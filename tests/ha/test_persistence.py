@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
@@ -160,6 +161,13 @@ def test_tank_from_dict_without_v014_keys_keeps_the_old_behaviour():
     assert state.cutoff_pending_iso == ""
     assert state.cycle_display_lift_kwh == 0.0
     assert state.water_missing_since_iso == ""
+
+
+@pytest.mark.parametrize("deferred", [None, 0.0, 0.2])
+def test_deferred_water_fallback_round_trip(deferred):
+    state = TankState(deficit_kwh=2.0, deferred_water_fallback_kwh=deferred)
+    assert tank_from_dict(tank_to_dict(state)) == state
+    assert tank_from_dict({"deficit_kwh": 2.0}).deferred_water_fallback_kwh is None
 
 
 def test_tank_from_dict_none_and_defaults():

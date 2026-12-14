@@ -262,7 +262,7 @@ class TankSocSensor(TankEntity, SensorEntity):
     _attr_native_unit_of_measurement = PERCENTAGE
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_icon = "mdi:water-percent"
-    _attr_suggested_display_precision = 0
+    _attr_suggested_display_precision = 1
     # The per-tick diagnostics change almost every minute, so recording them made
     # the recorder write a fresh attributes row per tick. Nothing reads their
     # history (the card reads them live; the replay tool uses only the state), so

@@ -30,6 +30,8 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from math import isfinite
+from typing import Any
 
 import aiohttp
 from homeassistant.const import UnitOfTemperature
@@ -47,18 +49,27 @@ _LOGGER = logging.getLogger(__name__)
 _MW_PER_GW = 1000.0
 
 
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if isfinite(number) else None
+
+
 def _parse_canonical_forecast_gw(forecast: list) -> list[tuple[datetime, float]]:
     """Parse ``wind_forecast_fi``'s canonical ``forecast`` attribute to (UTC, GW)."""
     out: list[tuple[datetime, float]] = []
     for entry in forecast:
         try:
             when = dt_util.parse_datetime(entry["start"])
-            if when is None:
-                continue
-            value = float(entry["value"])
+            value = _finite_float(entry["value"])
         except (TypeError, ValueError, KeyError):
             continue
-        out.append((dt_util.as_utc(when), value / _MW_PER_GW))
+        if when is not None and value is not None:
+            out.append((dt_util.as_utc(when), value / _MW_PER_GW))
     return out
 
 
@@ -73,10 +84,12 @@ def _parse_legacy_series_gw(attributes: Mapping) -> list[tuple[datetime, float]]
     out: list[tuple[datetime, float]] = []
     for point in data:
         try:
-            ts_ms, value = point[0], point[1]
-            out.append((datetime.fromtimestamp(ts_ms / 1000, tz=UTC), float(value)))
-        except (TypeError, ValueError, IndexError):
+            when = datetime.fromtimestamp(point[0] / 1000, tz=UTC)
+            value = _finite_float(point[1])
+        except (TypeError, ValueError, IndexError, KeyError, OverflowError, OSError):
             continue
+        if value is not None:
+            out.append((when, value))
     return out
 
 
@@ -90,8 +103,8 @@ async def async_wind_series_gw(hass: HomeAssistant, entity_id: str) -> list[tupl
     if state is None:
         return []
     forecast = state.attributes.get("forecast")
-    if isinstance(forecast, list) and forecast:
-        return _parse_canonical_forecast_gw(forecast)
+    if isinstance(forecast, list) and (parsed := _parse_canonical_forecast_gw(forecast)):
+        return parsed
     return _parse_legacy_series_gw(state.attributes)
 
 
@@ -130,16 +143,18 @@ async def async_daily_temp_forecast(hass: HomeAssistant, weather_entity: str) ->
     for entry in forecasts:
         try:
             when = dt_util.parse_datetime(entry.get("datetime", ""))
-            temp = entry.get("temperature")
-            if when is None or temp is None:
-                continue
-            low = entry.get("templow")
-            mean = (float(temp) + float(low)) / 2 if low is not None else float(temp)
+            temp = _finite_float(entry.get("temperature"))
+            low_raw = entry.get("templow")
+            low = _finite_float(low_raw)
         except (AttributeError, TypeError, ValueError):
             continue
+        if when is None or temp is None or (low_raw is not None and low is None):
+            continue
+        mean = temp / 2 + low / 2 if low is not None else temp
         if convert:
             mean = TemperatureConverter.convert(mean, unit, UnitOfTemperature.CELSIUS)
-        out[dt_util.as_local(when).date()] = mean
+        if isfinite(mean):
+            out[dt_util.as_local(when).date()] = mean
     return out
 
 
@@ -202,11 +217,11 @@ async def _daily_means(
     for entity_id, series in stats.items():
         per_day: dict[int, float] = {}
         for row in series:
-            mean = row.get("mean")
+            mean = _finite_float(row.get("mean"))
             try:
                 if mean is not None:
-                    per_day[int(_row_start_s(row))] = float(mean)
-            except (KeyError, TypeError, ValueError):
+                    per_day[int(_row_start_s(row))] = mean
+            except (KeyError, TypeError, ValueError, OverflowError):
                 continue
         result[entity_id] = per_day
     return result
@@ -220,8 +235,9 @@ async def async_fit_rows(
     days: int,
 ) -> list[tuple[float, float, float]]:
     """Aligned daily ``(temp °C, wind GW, price €/kWh)`` rows from LTS for fitting."""
-    start = dt_util.start_of_local_day() - timedelta(days=days)
-    stats = await _daily_means(hass, [price_entity, temp_entity, wind_entity], start)
+    end = dt_util.start_of_local_day()
+    start = end - timedelta(days=days)
+    stats = await _daily_means(hass, [price_entity, temp_entity, wind_entity], start, end)
     price = stats.get(price_entity, {})
     temp = stats.get(temp_entity, {})
     wind = stats.get(wind_entity, {})
@@ -256,12 +272,12 @@ async def async_hourly_price_rows(
     stats = await _statistics(hass, {price_entity}, start, end, "hour")
     rows: list[tuple[datetime, float]] = []
     for row in stats.get(price_entity, []):
-        mean = row.get("mean")
+        mean = _finite_float(row.get("mean"))
         if mean is None:
             continue
         try:
             when = datetime.fromtimestamp(_row_start_s(row), tz=UTC)
-            rows.append((dt_util.as_local(when), float(mean)))
+            rows.append((dt_util.as_local(when), mean))
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             continue
     return rows
@@ -325,13 +341,18 @@ def real_price_slots(state: State | None) -> list[tuple[datetime, datetime, floa
         if not isinstance(items, list):
             continue
         for item in items:
+            if not isinstance(item, Mapping):
+                continue
             try:
                 start = dt_util.parse_datetime(str(item["start"]))
-                end = dt_util.parse_datetime(str(item["end"])) if item.get("end") else None
-                buy = float(item["buy"])
+                raw_end = item.get("end")
+                end = dt_util.parse_datetime(str(raw_end)) if raw_end is not None else None
+                buy = _finite_float(item["buy"])
             except (TypeError, ValueError, KeyError):
                 continue
-            if start is None or start.tzinfo is None:
+            if start is None or start.tzinfo is None or buy is None:
+                continue
+            if raw_end is not None and (end is None or end.tzinfo is None or end <= start):
                 continue
             start = dt_util.as_utc(start)
             end = dt_util.as_utc(end) if end is not None else start + timedelta(minutes=15)
@@ -366,9 +387,8 @@ def current_pair(
     """Fallback pair: the buy-price sensor's current value vs the spot now."""
     if state is None or series is None:
         return None
-    try:
-        buy = float(state.state)
-    except (TypeError, ValueError):
+    buy = _finite_float(state.state)
+    if buy is None:
         return None
     step = timedelta(minutes=series.slot_minutes)
     for point in series.known:

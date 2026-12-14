@@ -179,6 +179,7 @@ async def test_published_target_survives_reload(hass: HomeAssistant) -> None:
     reloaded = entry.runtime_data.load
     assert reloaded.data[sid].predicted_minutes == pushed
     assert reloaded.data[sid].rationale["target_minutes"] == pushed
+    assert reloaded.data[sid].last_push_ok is True
 
     # Retarget the load → the restored cache no longer describes its scheduler.
     subentry = entry.subentries[sid]
@@ -188,4 +189,5 @@ async def test_published_target_survives_reload(hass: HomeAssistant) -> None:
     await hass.async_block_till_done()
     retargeted = entry.runtime_data.load
     assert sid not in retargeted._published
+    assert retargeted.data[sid].last_push_ok is None
     assert retargeted.data[sid].predicted_minutes != pushed  # live, with the new gain
