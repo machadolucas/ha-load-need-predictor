@@ -43,6 +43,9 @@ from .const import (
     CONF_PRICE_ENTITY,
     CONF_PRICE_SERIES_ENTITY,
     CONF_RATED_POWER_KW,
+    CONF_RESERVE_FLOOR_PCT,
+    CONF_RESERVE_SHOWER_LITERS,
+    CONF_RESERVE_SHOWERS,
     CONF_SHOWER_HUMIDITY_ENTITY,
     CONF_SHOWER_MOTION_ENTITY,
     CONF_SHOWER_TARGET_TEMP_C,
@@ -81,6 +84,7 @@ from .const import (
     TARGET_STEP_MINUTES,
     WATTCAST_ZONES,
 )
+from .reserve import ReservePolicy
 
 _SENSOR = selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
 _TEMP_SENSOR = selector.EntitySelector(
@@ -209,6 +213,22 @@ def _load_schema(defaults: dict) -> vol.Schema:
                     unit_of_measurement="%",
                     mode=selector.NumberSelectorMode.BOX,
                 )
+            ),
+            vol.Optional(
+                CONF_RESERVE_FLOOR_PCT,
+                default=defaults.get(CONF_RESERVE_FLOOR_PCT, ReservePolicy.floor_pct),
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(min=0, max=80, step=1, unit_of_measurement="%")
+            ),
+            vol.Optional(
+                CONF_RESERVE_SHOWERS,
+                default=defaults.get(CONF_RESERVE_SHOWERS, ReservePolicy.showers),
+            ): selector.NumberSelector(selector.NumberSelectorConfig(min=0, max=6, step=1)),
+            vol.Optional(
+                CONF_RESERVE_SHOWER_LITERS,
+                default=defaults.get(CONF_RESERVE_SHOWER_LITERS, ReservePolicy.shower_liters),
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(min=30, max=180, step=5, unit_of_measurement="L")
             ),
             vol.Optional(
                 CONF_SHOWER_MOTION_ENTITY, description=suggest(CONF_SHOWER_MOTION_ENTITY)

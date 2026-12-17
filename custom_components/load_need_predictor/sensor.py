@@ -282,6 +282,7 @@ class TankSocSensor(TankEntity, SensorEntity):
             "recent_showers",
             "appliance_profiles",
             "shadow_evaluation",
+            "reserve_forecast",
             "comfort_risk",
         }
     )
@@ -333,6 +334,11 @@ class TankSocSensor(TankEntity, SensorEntity):
             "comfort_risk": result.observation.get("comfort_risk", "unknown"),
             "shadow_evaluation": result.observation.get("evaluation", {}),
             "appliance_profiles": result.observation.get("appliance_profiles", {}),
+            **(
+                {"reserve_forecast": result.reserve_forecast}
+                if result.reserve_forecast is not None
+                else {}
+            ),
         }
 
 

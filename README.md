@@ -192,6 +192,28 @@ water temperature or guaranteed shower availability. **Hot-water availability is
 unknown**: stratification, mixing, flow and the temperature of the upper layer
 can make a shower cool even when the energy balance reports heat remaining.
 
+For a calibrated tank with a scheduler target, the sensor also publishes a
+`reserve_forecast` attribute. Enable the reserve policy on the matching Load
+Scheduler load to use it. The forecast by itself does not change heating or the
+predictor’s existing boost. The load settings default to a 35% base reserve and
+two 90 L showers at 40 °C. With a 300 L tank at 75 °C and a 12 °C inlet, that is
+62% ready charge. An anchor older than 48 hours or model uncertainty above 10%
+of capacity adds five percentage points. The forecast requests a fresh thermostat
+trip by the next local 07:00 once the anchor becomes stale.
+
+Expected loss combines standing loss and recent metered draw by local clock
+hour. Occupied demand fills gaps in the draw profile. After all configured
+residents have been away for 12 hours and no guest event is active, the forecast
+suspends reserve requests until an upcoming guest-calendar start or the next
+observed occupancy. The forecast uses the raw control charge and does not use
+shower or appliance observations.
+
+Version 1 of `reserve_forecast` includes a target entity, timestamp, charge and
+quality, and the `critical` and `urgent` flags. `losses` and `requirements` are
+cumulative kWh from `generated_at`, with timezone-aware ISO deadlines covering
+36 hours. Each requirement already accounts for projected loss. Use the maximum
+applicable cumulative requirement and do not add it to standalone demand.
+
 The estimate uses:
 
 - **Energy in** from the delivered-energy counter's deltas (cumulative, so

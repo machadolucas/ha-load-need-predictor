@@ -481,6 +481,18 @@ def test_explain_load_clamped_flag():
     # A normal 2-person day lands inside the band → no bound applied.
     mid = _explain(state, FeatureVector(people_home=2))
     assert mid["clamped"] is False
+
+    combined = predictor.explain_load(
+        state,
+        FeatureVector(people_home=2),
+        rated_power_kw=3.0,
+        min_minutes=40,
+        max_minutes=240,
+        deficit_minutes=200,
+    )
+    assert combined["predicted_minutes"] < 240
+    assert combined["target_minutes"] == 240
+    assert combined["clamped"] is True
     assert mid["predicted_minutes"] == 150
 
 

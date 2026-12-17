@@ -8,6 +8,7 @@ redact them anyway to keep shared dumps clean).
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
@@ -107,7 +108,7 @@ async def async_get_config_entry_diagnostics(
         result = (load.data or {}).get(subentry_id)
         tr = (runtime.tank.data or {}).get(subentry_id) if runtime.tank else None
         loads[subentry_id] = {
-            "config": async_redact_data(vars(cfg), _REDACT),
+            "config": async_redact_data(asdict(cfg), _REDACT),
             "model": model_to_dict(load.model_for(subentry_id)),
             "result": vars(result) if result else None,
             "tank": (
@@ -119,7 +120,11 @@ async def async_get_config_entry_diagnostics(
             ),
             "tank_result": (
                 {
-                    **{key: value for key, value in vars(tr).items() if key != "observation"},
+                    **{
+                        key: value
+                        for key, value in vars(tr).items()
+                        if key not in ("observation", "reserve_forecast")
+                    },
                     "quality_warnings": [
                         warning.partition(": ")[2]
                         if warning.startswith("Configured source ")

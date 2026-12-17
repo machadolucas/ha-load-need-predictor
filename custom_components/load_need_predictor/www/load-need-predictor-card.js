@@ -444,15 +444,16 @@ function loadExplanation(bd) {
   // need out explicitly so the two numbers don't look contradictory.
   const hasBacklog = isNum(bd.deficit_minutes) && bd.deficit_minutes > 0;
   const need = bold(mins(bd.predicted_minutes)) + (hasBacklog ? " need" : "");
-  let s3 = bd.clamped
-    ? `clamped to ${need} (limits ${Math.round(bd.min_minutes)}–${Math.round(
-        bd.max_minutes
-      )} min)`
-    : `rounded to ${need}`;
+  let s3 = `estimated ${need}`;
   if (hasBacklog) {
     s3 += ` + ${bold(mins(bd.deficit_minutes))} backlog from skipped/short days → target ${bold(
       mins(bd.target_minutes)
     )}`;
+  }
+
+  if (bd.clamped) {
+    const limits = `${Math.round(bd.min_minutes)}–${Math.round(bd.max_minutes)} min`;
+    s3 += ` (runtime limits ${limits})`;
   }
 
   return `<div class="explain">${s1}. ${s2}, ${s3}.</div>`;

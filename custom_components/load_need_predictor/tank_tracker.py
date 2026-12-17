@@ -70,15 +70,19 @@ from . import occupancy
 from .const import DOMAIN, TANK_TICK_SECONDS
 from .coordinator import LoadNeedPredictorCoordinator
 from .models import LoadConfig
+from .reserve import ReserveForecast, ReserveState, build_reserve_forecast
 from .runtime import LoadNeedPredictorConfigEntry
 from .source_health import appliance_offline, appliance_state, source_health_warnings
 from .tank_model import (
     TankParams,
+    TankState,
     TickInputs,
+    TickResult,
     apply_tick,
     capacity_kwh,
     cold_hinge_k,
     draw_kwh_from_liters,
+    fallback_draw_kwh,
     initial_state,
     liters_at_temp,
     profile_of,
@@ -165,6 +169,7 @@ class TankResult:
     quality_warnings: list[str] = field(default_factory=list)
     observation: dict = field(default_factory=dict)
     observation_enabled: bool = False
+    reserve_forecast: ReserveForecast | None = None
 
 
 class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
@@ -537,7 +542,96 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         except Exception:  # noqa: BLE001 - diagnostic path cannot break control
             _LOGGER.exception("Tank observation failed for load %s", sid)
             result.quality_warnings.append("Shower observations unavailable")
-        return result, tick.anchored or tick.cutoff or observation_changed
+        reserve_changed = False
+        try:
+            result.reserve_forecast, reserve_changed = self._reserve_forecast(
+                sid, cfg, state, tick, inputs, now
+            )
+        except Exception:  # noqa: BLE001 - optional forecast cannot break tank tracking
+            _LOGGER.exception("Tank reserve forecast failed for load %s", sid)
+        return result, tick.anchored or tick.cutoff or observation_changed or reserve_changed
+
+    def _reserve_forecast(
+        self,
+        sid: str,
+        cfg: LoadConfig,
+        previous: TankState,
+        tick: TickResult,
+        inputs: TickInputs,
+        now: datetime,
+    ) -> tuple[ReserveForecast | None, bool]:
+        """Use the raw charge ledger and metered draw, independent of shadow observations."""
+        target = cfg.target_number_entity
+        if not target:
+            return None, self._load.tank_reserves.pop(sid, None) is not None
+        state = self._load.tank_reserves.get(sid)
+        water_entity = cfg.water_total_entity or ""
+        if state is None or state.water_entity != water_entity:
+            state = self._load.tank_reserves[sid] = ReserveState(water_entity=water_entity)
+        local_now = dt_util.as_local(now)
+        guests = occupancy.guests_active(self.hass, cfg.guests_calendar_entity)
+        if (
+            (inputs.people_home or guests or not cfg.person_entities)
+            and tick.draw_source == "meter"
+            and not previous.water_missing_since_iso
+            and previous.pending_fallback_kwh == 0
+        ):
+            state.observe(local_now, inputs.elapsed_s, tick.draw_kwh)
+        anchor = dt_util.parse_datetime(tick.state.last_anchor_iso)
+        if not tick.state.calibrated or anchor is None or anchor.utcoffset() is None:
+            return None, False
+        # Like the daily occupancy policy, require a sustained absence. Unknown
+        # or missing occupant states already count as home in the existing helper.
+        away = (
+            bool(cfg.person_entities)
+            and not inputs.people_home
+            and not guests
+            and all(
+                now - person.last_changed >= timedelta(hours=12)
+                for entity_id in cfg.person_entities
+                if (person := self.hass.states.get(entity_id)) is not None
+            )
+        )
+        occupied_at = None
+        if away and cfg.guests_calendar_entity:
+            calendar = self.hass.states.get(cfg.guests_calendar_entity)
+            start = calendar.attributes.get("start_time") if calendar else None
+            if isinstance(start, str) and (event := dt_util.parse_datetime(start)) is not None:
+                event = dt_util.as_local(event)
+                if event > now:
+                    occupied_at = event
+
+        draw_args = (inputs.e_base, inputs.e_draw_per_person, inputs.empty_house_factor)
+        previous_recovery = state.recovery_by, state.urgent
+        forecast = build_reserve_forecast(
+            state,
+            cfg.reserve_policy,
+            local_now=local_now,
+            target_entity=target,
+            capacity_kwh=tick.capacity_kwh,
+            charge_pct=100 * model_soc(tick.state.deficit_kwh, tick.capacity_kwh),
+            cold_in_c=cfg.tank_cold_in_c,
+            last_anchor=anchor,
+            uncertainty_kwh=tick.uncertainty_kwh,
+            standby_kw=tick.standby_w_now / 1000,
+            fallback_draw_kw=fallback_draw_kwh(
+                *draw_args,
+                max(1, len(cfg.person_entities), inputs.people_home + int(guests)),
+                tick.standby_w_now,
+                60,
+            ),
+            away_draw_kw=fallback_draw_kwh(*draw_args, 0, tick.standby_w_now, 60),
+            away=away,
+            occupied_at=occupied_at,
+            rated_kw=cfg.rated_power_kw,
+            sources_available=(
+                inputs.energy_counter_kwh is not None
+                and inputs.heating_on is not None
+                and inputs.contactor_on is not None
+                and (not cfg.water_total_entity or tick.draw_source == "meter")
+            ),
+        )
+        return forecast, previous_recovery != (state.recovery_by, state.urgent)
 
     def _number(
         self, entity_id: str | None, *, temperature: bool = False, humidity: bool = False

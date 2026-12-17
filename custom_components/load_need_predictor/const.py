@@ -72,6 +72,10 @@ CONF_TANK_COLD_IN_C = "tank_cold_in_c"
 # Optional low-charge boost threshold; below this calibrated SoC the tracker
 # re-runs predict+push so the scheduler plans more heating. Empty disables.
 CONF_TANK_BOOST_SOC_PCT = "tank_boost_soc_pct"
+# Policy for scheduler consumers of the reserve forecast.
+CONF_RESERVE_FLOOR_PCT = "reserve_floor_pct"
+CONF_RESERVE_SHOWERS = "reserve_showers"
+CONF_RESERVE_SHOWER_LITERS = "reserve_shower_liters"
 # Optional observation sources: recorded in shadow mode, never control heating.
 CONF_SHOWER_MOTION_ENTITY = "shower_motion_entity"
 CONF_SHOWER_HUMIDITY_ENTITY = "shower_humidity_entity"

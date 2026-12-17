@@ -29,6 +29,9 @@ from .const import (
     CONF_PRICE_ENTITY,
     CONF_PRICE_SERIES_ENTITY,
     CONF_RATED_POWER_KW,
+    CONF_RESERVE_FLOOR_PCT,
+    CONF_RESERVE_SHOWER_LITERS,
+    CONF_RESERVE_SHOWERS,
     CONF_SHOWER_HUMIDITY_ENTITY,
     CONF_SHOWER_MOTION_ENTITY,
     CONF_SHOWER_TARGET_TEMP_C,
@@ -59,6 +62,7 @@ from .const import (
     DEFAULT_VAT_PCT,
     DEFAULT_WATTCAST_ZONE,
 )
+from .reserve import ReservePolicy
 
 
 @dataclass(frozen=True)
@@ -99,6 +103,7 @@ class LoadConfig:
     cold_appliance_entities: tuple[str, ...] = ()
     appliance_household_activity_entities: tuple[str, ...] = ()
     shower_target_temp_c: float = DEFAULT_SHOWER_TARGET_TEMP_C
+    reserve_policy: ReservePolicy = ReservePolicy()
 
     @property
     def tank_tracking_enabled(self) -> bool:
@@ -135,6 +140,11 @@ def load_config_from_data(data: Mapping) -> LoadConfig:
         raise ValueError("shower_target_temp_c must be between 30 and 45 °C")
     return LoadConfig(
         name=str(data.get(CONF_NAME, "")),
+        reserve_policy=ReservePolicy(
+            floor_pct=float(data.get(CONF_RESERVE_FLOOR_PCT, ReservePolicy.floor_pct)),
+            showers=int(data.get(CONF_RESERVE_SHOWERS, ReservePolicy.showers)),
+            shower_liters=float(data.get(CONF_RESERVE_SHOWER_LITERS, ReservePolicy.shower_liters)),
+        ),
         target_number_entity=data.get(CONF_TARGET_NUMBER_ENTITY),
         delivered_energy_entity=data.get(CONF_DELIVERED_ENERGY_ENTITY),
         delivered_runtime_entity=data.get(CONF_DELIVERED_RUNTIME_ENTITY),

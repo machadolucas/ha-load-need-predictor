@@ -174,6 +174,8 @@ async def test_anchor_pins_full_after_sustained_idle(hass: HomeAssistant, freeze
     await tracker.async_tick()
     assert tracker.data[sid].soc_pct != 100.0
     assert tracker.data[sid].calibrated is False
+    eid = _sensor_id(hass, sid, "tank_soc")
+    assert "reserve_forecast" not in hass.states.get(eid).attributes
 
     # Sustain both past the 120 s / 60 s thresholds → the anchor *transition*
     # fires and pins the tank exactly full.
@@ -185,6 +187,10 @@ async def test_anchor_pins_full_after_sustained_idle(hass: HomeAssistant, freeze
     assert r.latched is True
     assert r.last_full is not None
     assert r.deficit_kwh == pytest.approx(0.0, abs=1e-9)
+    reserve = hass.states.get(eid).attributes["reserve_forecast"]
+    assert reserve["target_entity"] == _TARGET
+    assert reserve["ready_pct"] == 62
+    assert reserve["charge_pct"] == 100
 
     # A following latched idle tick is *not* held at 100: the tank keeps losing
     # energy (standby + post-trip mixing) until the element re-engages.

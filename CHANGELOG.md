@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.16.0 — 2026-12-17
+
+- Publish a 36-hour hot-water reserve forecast for calibrated tanks linked to a
+  scheduler target. The optional scheduler policy can use recovery, planned
+  reserve and calibration deadlines alongside normal demand.
+- Report when the combined demand and tank deficit reaches the runtime clamp.
+
 ## 0.15.3 — 2026-12-14
 
 - Check scheduler targets before writing and verify the resulting value on

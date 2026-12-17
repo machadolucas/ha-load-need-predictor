@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date as date_cls
 from datetime import datetime, timedelta
 
@@ -70,6 +70,7 @@ from .predictor import (
     refit_occupancy_params,
     rolling_mae,
 )
+from .reserve import ReserveState
 from .runtime import LoadNeedPredictorConfigEntry
 from .statistics_source import (
     async_commanded_minutes,
@@ -186,6 +187,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         # Observation-only history must survive every snapshot without entering
         # either the demand model or the tank ledger used for heating control.
         self.tank_observations: dict[str, dict] = {}
+        self.tank_reserves: dict[str, ReserveState] = {}
         # What each load last pushed successfully (see PublishedTarget).
         self._published: dict[str, PublishedTarget] = {}
         # Serialises predict/capture (see the module docstring).
@@ -207,6 +209,8 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
                 self.tanks[subentry_id] = restored
             if isinstance(observations := payload.get("tank_observations"), dict):
                 self.tank_observations[subentry_id] = observations
+            if isinstance(reserve := payload.get("tank_reserve"), dict):
+                self.tank_reserves[subentry_id] = ReserveState.from_dict(reserve)
         self._prune_tank_observations()
         # The last *successfully pushed* target survives a restart/reload, so
         # the sensor keeps showing what the scheduler holds rather than an
@@ -253,6 +257,11 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
                 **(
                     {"tank_observations": self.tank_observations[subentry_id]}
                     if subentry_id in self.tank_observations
+                    else {}
+                ),
+                **(
+                    {"tank_reserve": asdict(self.tank_reserves[subentry_id])}
+                    if subentry_id in self.tank_reserves
                     else {}
                 ),
                 # Additive (defaults-tolerant): the last successful push.

@@ -287,9 +287,9 @@ def explain_load(
     raw_minutes = kwh_to_minutes(predicted_kwh, rated_power_kw)
     minutes = clamp_minutes(raw_minutes, min_minutes, max_minutes, step)
     deficit = max(0.0, deficit_minutes)
-    _, target_minutes = open_cycle(raw_minutes, deficit, min_minutes, max_minutes, step)
+    pending, target_minutes = open_cycle(raw_minutes, deficit, min_minutes, max_minutes, step)
     # "clamped" = the safety floor or cap moved the answer (vs. only step-rounding).
-    stepped = round(raw_minutes / step) * step
+    stepped = round(pending / step) * step
     return {
         # Inputs (the day's feature snapshot).
         "people_home": people,
@@ -321,7 +321,7 @@ def explain_load(
         # Deficit carryover: backlog owed + the actual target pushed (need + backlog).
         "deficit_minutes": round(deficit, 1),
         "target_minutes": target_minutes,
-        "clamped": minutes != stepped,
+        "clamped": target_minutes != stepped,
         # Conversion / clamp config (so the card can show the limits applied).
         "rated_power_kw": rated_power_kw,
         "min_minutes": min_minutes,
