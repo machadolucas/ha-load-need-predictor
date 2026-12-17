@@ -36,9 +36,10 @@ Because ``anchored`` is now the transition tick alone, it is still exactly the
 calibrated tank's SoC has fallen below the load's boost threshold, the tracker
 re-runs the load's predict/push (which, via feedback #1 in the coordinator, folds
 the measured deficit into a bigger target) so the scheduler books more heating
-before the tank empties. Hysteresis + a rate limit live in the pure model; the
-push runs as its own task (it can outlast a tick; while it is in flight that
-load's boost isn't re-evaluated), the disarm is applied onto the *latest* tank
+before the tank empties. A scheduler target reporting ``reserve_mode: unified``
+owns recovery and skips this trigger. Hysteresis + a rate limit live in the pure
+model. The push runs as its own task, and the tracker suspends the boost check
+while that task is running. It applies the disarm onto the *latest* tank
 state only once the push actually succeeded (a dead scheduler target must not
 consume the trigger), and a failed push is retried at most every
 :data:`BOOST_RETRY_INTERVAL` after it completed, so it can't re-plan every tick.
@@ -467,7 +468,11 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         tick = apply_tick(state, params, inputs)
         self._load.tanks[sid] = tick.state
 
-        if cfg.tank_boost_soc_pct is not None and sid not in self._boost_in_flight:
+        if (
+            cfg.tank_boost_soc_pct is not None
+            and sid not in self._boost_in_flight
+            and not self._has_unified_reserve(cfg.target_number_entity)
+        ):
             # The boost is a *control* decision, so it reads the same clamped raw
             # ledger the coordinator sizes the ask from — not the display curve.
             # While a boost push is in flight nothing is evaluated: another fire
@@ -500,7 +505,7 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
                 self._boost_in_flight.add(sid)
                 task = self.config_entry.async_create_task(
                     self.hass,
-                    self._async_boost(sid, boosted_state.last_boost_iso),
+                    self._async_boost(sid, boosted_state.last_boost_iso, cfg.target_number_entity),
                     name=f"{DOMAIN}_tank_boost_{sid}",
                 )
                 self._boost_tasks.add(task)
@@ -542,14 +547,11 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         except Exception:  # noqa: BLE001 - diagnostic path cannot break control
             _LOGGER.exception("Tank observation failed for load %s", sid)
             result.quality_warnings.append("Shower observations unavailable")
-        reserve_changed = False
         try:
-            result.reserve_forecast, reserve_changed = self._reserve_forecast(
-                sid, cfg, state, tick, inputs, now
-            )
+            result.reserve_forecast = self._reserve_forecast(sid, cfg, state, tick, inputs, now)
         except Exception:  # noqa: BLE001 - optional forecast cannot break tank tracking
             _LOGGER.exception("Tank reserve forecast failed for load %s", sid)
-        return result, tick.anchored or tick.cutoff or observation_changed or reserve_changed
+        return result, tick.anchored or tick.cutoff or observation_changed
 
     def _reserve_forecast(
         self,
@@ -559,11 +561,12 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         tick: TickResult,
         inputs: TickInputs,
         now: datetime,
-    ) -> tuple[ReserveForecast | None, bool]:
+    ) -> ReserveForecast | None:
         """Use the raw charge ledger and metered draw, independent of shadow observations."""
         target = cfg.target_number_entity
         if not target:
-            return None, self._load.tank_reserves.pop(sid, None) is not None
+            self._load.tank_reserves.pop(sid, None)
+            return None
         state = self._load.tank_reserves.get(sid)
         water_entity = cfg.water_total_entity or ""
         if state is None or state.water_entity != water_entity:
@@ -579,7 +582,7 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
             state.observe(local_now, inputs.elapsed_s, tick.draw_kwh)
         anchor = dt_util.parse_datetime(tick.state.last_anchor_iso)
         if not tick.state.calibrated or anchor is None or anchor.utcoffset() is None:
-            return None, False
+            return None
         # Like the daily occupancy policy, require a sustained absence. Unknown
         # or missing occupant states already count as home in the existing helper.
         away = (
@@ -602,10 +605,9 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
                     occupied_at = event
 
         draw_args = (inputs.e_base, inputs.e_draw_per_person, inputs.empty_house_factor)
-        previous_recovery = state.recovery_by, state.urgent
-        forecast = build_reserve_forecast(
+        return build_reserve_forecast(
             state,
-            cfg.reserve_policy,
+            cfg.reserve_preferences,
             local_now=local_now,
             target_entity=target,
             capacity_kwh=tick.capacity_kwh,
@@ -623,7 +625,6 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
             away_draw_kw=fallback_draw_kwh(*draw_args, 0, tick.standby_w_now, 60),
             away=away,
             occupied_at=occupied_at,
-            rated_kw=cfg.rated_power_kw,
             sources_available=(
                 inputs.energy_counter_kwh is not None
                 and inputs.heating_on is not None
@@ -631,7 +632,6 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
                 and (not cfg.water_total_entity or tick.draw_source == "meter")
             ),
         )
-        return forecast, previous_recovery != (state.recovery_by, state.urgent)
 
     def _number(
         self, entity_id: str | None, *, temperature: bool = False, humidity: bool = False
@@ -864,7 +864,12 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         if self._boost_tasks:
             await asyncio.wait(set(self._boost_tasks), timeout=timeout)
 
-    async def _async_boost(self, sid: str, fired_iso: str) -> None:
+    def _has_unified_reserve(self, target: str | None) -> bool:
+        """Read the ownership marker on this load's scheduler target number."""
+        state = self.hass.states.get(target) if target else None
+        return state is not None and state.attributes.get("reserve_mode") == "unified"
+
+    async def _async_boost(self, sid: str, fired_iso: str, target: str | None) -> None:
         """Run one boost re-plan and commit its bookkeeping only on success.
 
         Feedback #1 folds the measured deficit into the push. On success only
@@ -876,6 +881,8 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         a while doesn't retry the moment it gives up.
         """
         try:
+            if self._has_unified_reserve(target):
+                return
             try:
                 pushed = await self._load.async_predict_and_push(only=sid)
             except Exception:  # noqa: BLE001 - a failed push must not lose the trigger

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.17.0 — 2026-12-17
+
+- Publish a 72-hour, version 2 tank forecast with current charge, occupancy,
+  cumulative heat loss and shower preferences for the unified Load Scheduler planner.
+- Let the linked unified planner handle low-charge recovery. Legacy scheduler
+  targets continue to receive the optional low-charge runtime boost.
+
 ## 0.16.0 — 2026-12-17
 
 - Publish a 36-hour hot-water reserve forecast for calibrated tanks linked to a

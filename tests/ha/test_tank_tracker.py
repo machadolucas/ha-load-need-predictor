@@ -189,7 +189,10 @@ async def test_anchor_pins_full_after_sustained_idle(hass: HomeAssistant, freeze
     assert r.deficit_kwh == pytest.approx(0.0, abs=1e-9)
     reserve = hass.states.get(eid).attributes["reserve_forecast"]
     assert reserve["target_entity"] == _TARGET
-    assert reserve["ready_pct"] == 62
+    assert reserve["version"] == 2
+    assert reserve["floor_pct"] == 35
+    assert reserve["showers"] == 2
+    assert reserve["shower_kwh"] == pytest.approx(2.93, abs=0.005)
     assert reserve["charge_pct"] == 100
 
     # A following latched idle tick is *not* held at 100: the tank keeps losing
@@ -375,11 +378,14 @@ async def test_no_tank_hub_registers_no_timer(hass: HomeAssistant) -> None:
 # 8 ─ a low calibrated charge boosts the scheduler push ───────────────────────
 
 
-async def test_low_charge_boost_pushes_once(hass: HomeAssistant) -> None:
+@pytest.mark.parametrize("unified", [False, True])
+async def test_low_charge_boost_ownership(hass: HomeAssistant, unified: bool) -> None:
     entry = await _setup(hass)
     tracker, coord = entry.runtime_data.tank, entry.runtime_data.load
     sid = _tank_sid(entry)
     calls = async_mock_service(hass, "number", "set_value")
+    if unified:
+        hass.states.async_set(_TARGET, "0", {"reserve_mode": "unified"})
 
     # Both booleans off → no anchor to reset the seeded deficit.
     hass.states.async_set(_SWITCH, "off")
@@ -391,6 +397,14 @@ async def test_low_charge_boost_pushes_once(hass: HomeAssistant) -> None:
 
     await tracker.async_tick()
     await hass.async_block_till_done()  # the boost push runs as its own task
+    if unified:
+        assert len(calls) == 0
+        assert coord.tanks[sid].boost_armed is True
+        # A legacy scheduler can resume ownership without consuming the trigger.
+        hass.states.async_set(_TARGET, "0")
+        await tracker.async_tick()
+        await hass.async_block_till_done()
+
     assert len(calls) == 1  # one predict/push fired by the boost
     # The push folds in the measured tank deficit → far above the ~105 min need.
     assert calls[-1].data["value"] > 105

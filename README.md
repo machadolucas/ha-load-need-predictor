@@ -192,27 +192,30 @@ water temperature or guaranteed shower availability. **Hot-water availability is
 unknown**: stratification, mixing, flow and the temperature of the upper layer
 can make a shower cool even when the energy balance reports heat remaining.
 
-For a calibrated tank with a scheduler target, the sensor also publishes a
-`reserve_forecast` attribute. Enable the reserve policy on the matching Load
-Scheduler load to use it. The forecast by itself does not change heating or the
-predictor’s existing boost. The load settings default to a 35% base reserve and
-two 90 L showers at 40 °C. With a 300 L tank at 75 °C and a 12 °C inlet, that is
-62% ready charge. An anchor older than 48 hours or model uncertainty above 10%
-of capacity adds five percentage points. The forecast requests a fresh thermostat
-trip by the next local 07:00 once the anchor becomes stale.
+For a calibrated tank linked to a scheduler target, the sensor publishes
+`reserve_forecast` for Load Scheduler's unified tank planner. Configure the
+preferred charge remaining after the planned showers, the number of showers,
+and the volume per shower. The defaults are 35% after two 90 L showers at
+40 °C. With a 12 °C inlet, one such shower represents about 2.93 kWh.
 
-Expected loss combines standing loss and recent metered draw by local clock
-hour. Occupied demand fills gaps in the draw profile. After all configured
-residents have been away for 12 hours and no guest event is active, the forecast
-suspends reserve requests until an upcoming guest-calendar start or the next
-observed occupancy. The forecast uses the raw control charge and does not use
-shower or appliance observations.
+The forecast projects standing loss and recent metered draw by local clock
+hour. Occupied demand fills gaps in the draw profile. The forecast reports the
+household away after all configured residents have been away for 12 hours with
+no active guest event. An upcoming guest-calendar start supplies a known return
+to occupied demand. The forecast uses the raw control charge and meter-based
+draw profile, independent of the optional shower and appliance observations.
 
-Version 1 of `reserve_forecast` includes a target entity, timestamp, charge and
-quality, and the `critical` and `urgent` flags. `losses` and `requirements` are
-cumulative kWh from `generated_at`, with timezone-aware ISO deadlines covering
-36 hours. Each requirement already accounts for projected loss. Use the maximum
-applicable cumulative requirement and do not add it to standalone demand.
+Version 2 of `reserve_forecast` publishes `generated_at`, `target_entity`,
+`charge_pct`, `capacity_kwh`, `anchor_age_hours`, `quality`, `away` and
+`occupied_at` (a timezone-aware ISO timestamp or `null`). `losses` contains
+`{by, kwh}` points for cumulative expected standing and usage losses, starting
+at zero at `generated_at` and covering 72 hours. `shower_kwh` is for one
+configured shower, `showers` is the count, and `floor_pct` is the preferred
+remaining charge after that count. Poor sensor availability or uncertainty
+above 10% of capacity marks the quality degraded. Load Scheduler sets the
+heating plan and calibration timing. When the linked target reports
+`reserve_mode: unified`, its planner also owns low-charge recovery. The daily
+prediction still refreshes the normal runtime target.
 
 The estimate uses:
 
@@ -333,13 +336,11 @@ database; the charge % itself and the learned parameters keep their history.
   again (the stored charge is then ignored).
 - At capture time, the charge is snapshotted so the next day's calibration can
   learn from true demand (energy in minus the change in charge).
-- An optional **low-charge boost** re-runs predict + push immediately when the
-  charge falls below a threshold (default 20 %), so the scheduler plans more
-  heating before the tank runs cold. It re-arms only after the charge recovers
-  (15 points above the threshold, or a full tank for high thresholds) and fires
-  at most once per six hours. If the push fails (e.g. the scheduler target is
-  unavailable) the boost isn't used up: it retries every 15 minutes until a push
-  goes through.
+- With a legacy scheduler target, the optional **low-charge boost** refreshes
+  the runtime target when charge falls below your configured threshold. It
+  re-arms after charge recovers by 15 percentage points, capped at full charge,
+  and fires at most once every six hours. Failed pushes retry every 15 minutes.
+  A target in unified mode manages low-charge recovery through the tank forecast.
 
 Enable it by setting the load's **heating-active detector** (a binary sensor
 that is on only while the element actually draws power — e.g. an LED or current

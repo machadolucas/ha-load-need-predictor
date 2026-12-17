@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 import sys
 from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 from zoneinfo import ZoneInfo
@@ -22,7 +22,7 @@ _NOW = datetime(2026, 1, 10, 15, 20, tzinfo=ZoneInfo("Europe/Helsinki"))
 _CAPACITY = 300 * 63 * (4.186 / 3600)
 
 
-def _forecast(state=None, **changes):
+def _forecast(state=None, preferences=None, **changes):
     args = {
         "local_now": _NOW,
         "target_entity": "number.heater_target",
@@ -35,90 +35,82 @@ def _forecast(state=None, **changes):
         "fallback_draw_kw": 0.2,
         "away_draw_kw": 0.0,
         "away": False,
-        "rated_kw": 3,
     }
     args.update(changes)
     return reserve.build_reserve_forecast(
-        state or reserve.ReserveState(), reserve.ReservePolicy(), **args
+        state or reserve.ReserveState(), preferences or reserve.ReservePreferences(), **args
     )
 
 
-def _requirement(forecast, reason):
-    return next(row for row in forecast["requirements"] if row["reason"] == reason)
-
-
-def test_contract_and_recovery_only_include_losses_once():
+def test_forecast_contract_and_loss_horizon():
     forecast = _forecast()
-    assert forecast["version"] == 1
-    assert forecast["ready_pct"] == 62
+    assert set(forecast) == {
+        "version",
+        "generated_at",
+        "target_entity",
+        "capacity_kwh",
+        "charge_pct",
+        "floor_pct",
+        "showers",
+        "shower_kwh",
+        "quality",
+        "anchor_age_hours",
+        "away",
+        "occupied_at",
+        "losses",
+    }
+    assert forecast["version"] == 2
+    assert forecast["charge_pct"] == 60
+    assert forecast["showers"] == 2
+    assert forecast["floor_pct"] == 35
     assert forecast["shower_kwh"] == pytest.approx(2.93, abs=0.005)
-    assert not forecast["urgent"]
-    assert not forecast["critical"]
-    assert forecast["losses"][-1]["kwh"] == pytest.approx(36 * 0.3)
-    assert datetime.fromisoformat(forecast["losses"][-1]["by"]) == _NOW + timedelta(hours=36)
-    recovery = _requirement(forecast, "recovery")
-    assert datetime.fromisoformat(recovery["by"]) == _NOW + timedelta(hours=2)
-    assert recovery["kwh"] == pytest.approx(0.07 * _CAPACITY + 0.6, abs=0.0001)
-    kwh = [item["kwh"] for item in forecast["requirements"]]
-    assert kwh == sorted(kwh)
+    assert forecast["occupied_at"] is None
+    assert forecast["losses"][0] == {"by": forecast["generated_at"], "kwh": 0.0}
+    assert forecast["losses"][-1]["kwh"] == pytest.approx(72 * 0.3)
+    assert datetime.fromisoformat(forecast["losses"][-1]["by"]) == _NOW + timedelta(hours=72)
 
 
-def test_urgent_recovery_persists_deadline_through_restart_and_has_hysteresis():
-    state = reserve.ReserveState()
-    urgent = _forecast(state, charge_pct=34)
-    initial = _requirement(urgent, "recovery")
-    due = datetime.fromisoformat(initial["by"])
-    assert urgent["urgent"] and urgent["critical"]
-    assert due > _NOW + timedelta(hours=2)
-    restored = reserve.ReserveState.from_dict(asdict(state))
-    warming = _forecast(restored, charge_pct=64, local_now=_NOW + timedelta(minutes=5))
-    assert warming["urgent"] and not warming["critical"]
-    assert _requirement(warming, "recovery")["by"] == initial["by"]
-    recovered = _forecast(restored, charge_pct=67, local_now=_NOW + timedelta(minutes=10))
-    assert not recovered["urgent"]
-    assert all(row["reason"] != "recovery" for row in recovered["requirements"])
+def test_custom_shower_preferences_and_quality():
+    settings = reserve.ReservePreferences(floor_pct=42, showers=3, shower_liters=60)
+    anchor = _NOW - timedelta(days=8)
+    forecast = _forecast(preferences=settings, last_anchor=anchor, cold_in_c=10)
+    assert forecast["floor_pct"] == 42
+    assert forecast["showers"] == 3
+    assert forecast["shower_kwh"] == pytest.approx(60 * 30 * 4.186 / 3600, abs=0.001)
+    assert forecast["anchor_age_hours"] == 8 * 24
+    assert forecast["quality"] == "normal"
+    assert _forecast(uncertainty_kwh=3.0)["quality"] == "degraded"
+    assert _forecast(sources_available=False)["quality"] == "degraded"
 
 
-def test_stale_anchor_calibration_and_margin_expire_after_trip():
-    anchor = _NOW - timedelta(hours=49)
-    forecast = _forecast(last_anchor=anchor, charge_pct=80)
-    assert forecast["quality"] == "degraded"
-    assert forecast["ready_pct"] == 67
-    calibration = _requirement(forecast, "calibration")
-    due = datetime.fromisoformat(calibration["by"]).astimezone(_NOW.tzinfo)
-    assert due.hour == 7 and due.date() > _NOW.date()
-    after = _forecast(last_anchor=anchor, local_now=due + timedelta(minutes=1), charge_pct=80)
-    assert datetime.fromisoformat(_requirement(after, "calibration")["by"]) == due + timedelta(
-        days=1
-    )
-    trip = _forecast(last_anchor=_NOW, charge_pct=100)
-    assert trip["quality"] == "normal"
-    assert trip["ready_pct"] == 62
-    assert all(row["reason"] != "calibration" for row in trip["requirements"])
+def test_restore_meter_profile_from_v1_with_obsolete_recovery_fields():
+    state = reserve.ReserveState(water_entity="sensor.water")
+    state.observe(_NOW, 60, 0.4)
+    stored = {**asdict(state), "recovery_by": "obsolete", "urgent": True}
+    assert asdict(reserve.ReserveState.from_dict(stored)) == asdict(state)
 
 
-def test_urgent_recovery_takes_precedence_over_a_nearer_calibration_deadline():
-    now = _NOW.replace(hour=6)
-    forecast = _forecast(charge_pct=30, local_now=now, last_anchor=now - timedelta(hours=49))
-    assert forecast["urgent"] and forecast["critical"]
-    recovery = _requirement(forecast, "recovery")
-    assert datetime.fromisoformat(recovery["by"]) > now.replace(hour=7, minute=0)
-    assert all(row["reason"] != "calibration" for row in forecast["requirements"])
-
-
-def test_away_resets_recovery_and_prepares_for_known_occupancy():
-    state = reserve.ReserveState()
-    _forecast(state, charge_pct=30)
-    away = _forecast(state, away=True, charge_pct=30)
-    assert away["away"] and away["critical"]
-    assert not away["urgent"]
-    assert away["requirements"] == []
-    assert away["losses"][-1]["kwh"] == 3.6
+def test_away_loss_rate_changes_at_known_occupancy():
+    away = _forecast(away=True, charge_pct=30)
+    assert away["away"]
+    assert away["losses"][-1]["kwh"] == 7.2
+    assert away["occupied_at"] is None
     visit = _NOW + timedelta(hours=7, minutes=5)
-    returning = _forecast(state, away=True, occupied_at=visit, charge_pct=30)
-    first = returning["requirements"][0]
-    assert datetime.fromisoformat(first["by"]) == visit
-    assert first["kwh"] == pytest.approx(0.32 * _CAPACITY + 0.1 * (7 + 5 / 60), abs=0.0001)
+    returning = _forecast(away=True, occupied_at=visit, charge_pct=30)
+    assert datetime.fromisoformat(returning["occupied_at"]) == visit
+    return_loss = next(row for row in returning["losses"] if row["by"] == returning["occupied_at"])
+    assert return_loss["kwh"] == pytest.approx(0.1 * (7 + 5 / 60), abs=0.0001)
+    assert returning["losses"][-1]["kwh"] == pytest.approx(
+        return_loss["kwh"] + 0.3 * (72 - 7 - 5 / 60), abs=0.0001
+    )
+
+
+def test_loss_horizon_uses_elapsed_hours_across_a_daylight_saving_transition():
+    now = datetime(2026, 3, 28, 17, tzinfo=_NOW.tzinfo)
+    forecast = _forecast(local_now=now)
+    instants = [datetime.fromisoformat(row["by"]) for row in forecast["losses"]]
+    assert instants == [now.astimezone(UTC) + timedelta(hours=h) for h in range(73)]
+    assert forecast["losses"][-1]["kwh"] == pytest.approx(72 * 0.3)
 
 
 def test_hourly_meter_profile_is_used_with_adequate_recent_coverage():
