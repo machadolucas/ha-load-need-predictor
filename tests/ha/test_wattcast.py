@@ -204,7 +204,10 @@ async def _setup(
         data={"name": "P", "predict_time": "14:00:00", "capture_time": "23:55:00"},
         subentries_data=[
             ConfigSubentryData(
-                subentry_type=SUBENTRY_TYPE_PRICE_FORECAST, title="LVV", unique_id=None, data=sub
+                subentry_type=SUBENTRY_TYPE_PRICE_FORECAST,
+                title="LVV",
+                unique_id=None,
+                data=sub,
             )
         ],
     )
@@ -645,7 +648,7 @@ async def test_backoff_ladder(hass: HomeAssistant, freezer, wattcast):
     assert state.failing_since == _NOW  # consecutive-failure clock not reset
 
     # A success resets to the hourly cadence.
-    wattcast.return_value = _ok()
+    wattcast.return_value = _ok(made_at=state.next_fetch - timedelta(minutes=7))
     freezer.move_to(state.next_fetch)
     now = dt_util.utcnow()
     await fc.async_tick()
@@ -1052,9 +1055,9 @@ async def test_dst_fall_back_day_has_100_quarters(hass: HomeAssistant, freezer, 
     # The repeated 03:00 hour shows up with both offsets, in order.
     starts = [s["start"] for s in slots if s["start"].startswith("2026-10-25T03:00")]
     assert starts == ["2026-10-25T03:00:00+03:00", "2026-10-25T03:00:00+02:00"]
-    # The snapshot still has 24 wall-clock hours (the repeat merged).
+    # Each delivery hour has its own forecast, including both DST folds.
     entry_ = next(e for e in fc.log[sid] if e["date"] == "2026-10-25")
-    assert len(entry_["hourly"]["wattcast"]) == 24
+    assert len(entry_["hourly"]["wattcast"]) == 25
     assert all(v is not None for v in entry_["hourly"]["wattcast"])
 
 
@@ -1141,7 +1144,9 @@ async def test_reconfigure_refits_mapping_from_cache_without_fetch(
     await fc.async_flush()
     subentry = entry.subentries[sid]
     hass.config_entries.async_update_subentry(
-        entry, subentry, data={**subentry.data, "price_series_entity": "sensor.nordpool"}
+        entry,
+        subentry,
+        data={**subentry.data, "price_series_entity": "sensor.nordpool"},
     )
     await hass.async_block_till_done()
     new = entry.runtime_data.forecast
@@ -1538,3 +1543,107 @@ async def test_flush_closes_writes_so_a_late_tick_cannot_overwrite(
     assert hass_storage.get(key) == before
     fc.async_reopen()  # a failed unload resumes writes
     assert fc._closing is False
+
+
+async def test_stale_wattcast_leaves_fresh_local_usable(hass, freezer, wattcast):
+    _, fc, sid = await _setup(hass, freezer, local=True)
+    wattcast.return_value = _FAIL
+    freezer.tick(timedelta(hours=3))
+    await fc.async_tick()
+    assert fc.data[sid].wattcast_stale
+    assert not fc.data[sid].stale
+    assert {slot["src"] for slot in fc.data[sid].slots} <= {"local", "wattcast_known"}
+    assert "local" in {slot["src"] for slot in fc.data[sid].slots}
+
+
+async def test_freshness_changes_during_retry_after(hass, freezer, wattcast):
+    _, fc, sid = await _setup(hass, freezer)
+    wattcast.return_value = WattcastFetch(None, "rate limited", retry_after_s=18_000)
+    freezer.tick(timedelta(hours=1))
+    await fc.async_tick()
+    assert not fc.data[sid].stale
+    freezer.tick(timedelta(hours=2))
+    await fc.async_tick()
+    assert wattcast.await_count == 2
+    assert fc.data[sid].stale
+
+
+async def test_same_old_issue_raises_repair_until_newer_issue(hass, freezer, wattcast):
+    _, fc, sid = await _setup(hass, freezer)
+    registry = ir.async_get(hass)
+    issue = f"wattcast_unreachable_{sid}"
+    freezer.tick(timedelta(hours=4))
+    await fc.async_tick()
+    assert fc.fetch[sid].last_error
+    assert (DOMAIN, issue) not in registry.issues
+
+    freezer.tick(timedelta(hours=6))
+    await fc.async_tick()
+    assert (DOMAIN, issue) in registry.issues
+
+    freezer.tick(timedelta(hours=1))
+    wattcast.return_value = _ok(made_at=dt_util.utcnow())
+    await fc.async_tick()
+    assert (DOMAIN, issue) not in registry.issues
+
+
+async def test_snapshot_retains_original_coverage_after_partial_publication(
+    hass, freezer, wattcast
+):
+    _, fc, sid = await _setup(hass, freezer)
+    day = (dt_util.as_local(dt_util.utcnow()).date() + timedelta(days=2)).isoformat()
+    tz = dt_util.get_default_time_zone()
+    fc._snapshot(sid, {"wattcast": {day: [0.1] * 24}}, "wattcast", tz)
+    fc._snapshot(sid, {"wattcast": {day: [None] * 4 + [0.2] * 20}}, "wattcast", tz)
+    row = next(entry for entry in fc.log[sid] if entry["date"] == day)
+    assert row["hourly"]["wattcast"] == [0.1] * 24
+    assert row["frozen"]
+
+
+async def test_quarter_scoring_reports_realised_cost_of_cheapest_window(hass, freezer, wattcast):
+    _, fc, sid = await _setup(hass, freezer)
+    day = dt_util.start_of_local_day() - timedelta(days=1)
+    start = dt_util.as_utc(day)
+    forecast = [0.05] * 8 + [0.20] * 88
+    actual = [0.20] * 8 + [0.10] * 88
+    fc.log[sid] = [
+        _past_entry(
+            day,
+            src="wattcast",
+            predicted=0.1,
+            hourly={"wattcast": [0.1] * 24},
+            quarterly={"wattcast": forecast},
+        )
+    ]
+    prices = [
+        {
+            "start": (start + i * _Q).isoformat(),
+            "end": (start + (i + 1) * _Q).isoformat(),
+            "buy": buy,
+        }
+        for i, buy in enumerate(actual)
+    ]
+    hass.states.async_set("sensor.nordpool", "0.1", {"data_yesterday": prices})
+    rows = [(start + timedelta(hours=i), 0.1) for i in range(24)]
+    with patch(f"{_MOD}.async_hourly_price_rows", new=AsyncMock(return_value=rows)):
+        await fc.async_evaluate()
+
+    measured = fc.data[sid].mae_by_source["wattcast"]
+    assert measured["quarterly_mae"] == pytest.approx((0.15 * 8 + 0.10 * 88) / 96, abs=1e-5)
+    assert measured["two_hour_window_regret_per_kwh"] == pytest.approx(0.10)
+
+
+async def test_bad_cache_sections_kept_separate(hass, freezer, wattcast):
+    _, fc, sid = await _setup(hass, freezer)
+    payload = fc._runtime_snapshot()
+    payload[sid].update(
+        shape=42,
+        pairs=[None],
+        eval=[1, {}],
+        fetch=["bad"],
+        log=[{}, {"date": "2026-01-02", "hourly": {"local": [{}]}}],
+    )
+    with patch.object(fc._store, "async_load", return_value=payload):
+        await fc.async_load_runtime()
+    assert fc.wattcast[sid] and not fc.pairs[sid] and fc.eval_errors[sid] == [1]
+    assert fc.log[sid][0]["hourly"] == {}

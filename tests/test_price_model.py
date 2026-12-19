@@ -160,3 +160,19 @@ def test_describe_exposes_coefficients():
 
 def test_no_homeassistant_import():
     assert "homeassistant" not in _PATH.read_text()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("means", [0.0]),
+        ("stds", [0.0] * 4),
+        ("betas", [float("inf")] * 4),
+        ("intercept", float("nan")),
+        ("n", float("inf")),
+    ],
+)
+def test_restore_discard_invalid_fit(field, value):
+    data = pm.fit(_grid()).to_dict()
+    data[field] = value
+    assert pm.FittedModel.from_dict(data) is None

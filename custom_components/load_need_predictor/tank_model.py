@@ -218,6 +218,8 @@ WATER_STALE_AFTER_S = 900.0
 WATER_RATE_WINDOW_MIN = 15.0
 
 # ── Energy-counter guards ─────────────────────────────────────────────────────
+# Powercalc reports its 3 kW element in 10-minute batches while it runs.
+ENERGY_REPORT_LAG_MIN = 15.0
 # A cumulative counter that steps *down* by less than this is a restore-after-
 # restart rollback (powercalc re-published an older value on 2026-09-03), not a
 # reset: keep the old baseline and let the counter catch up. Larger drops are
@@ -399,6 +401,22 @@ class TankState:
     # Estimated draw that has not been charged while waiting for the meter.
     # None also identifies a pre-accumulator snapshot during a meter outage.
     deferred_water_fallback_kwh: float | None = None
+    # Accepted counter baselines survive a suspect reading until corroborated.
+    energy_baseline_iso: str = ""
+    energy_suspect_kwh: float | None = None
+    energy_suspect_iso: str = ""
+    energy_heating_min: float = 0.0
+    water_suspect_l: float | None = None
+    water_suspect_iso: str = ""
+    # Run evidence is cleared at relay-off and at each full-tank anchor.
+    heated_since_anchor: bool = False
+    # Keep both ledgers without provisional draw so clipping cannot cause the
+    # recovery to refund charge or draw that never made it into either ledger.
+    fallback_free_deficit_kwh: float | None = None
+    fallback_free_cycle_kwh: float | None = None
+    cycle_standby_kwh: float | None = None
+    cycle_standby_capped: bool = False
+    cycle_max_cold_k: float = 0.0
     version: str = TANK_VERSION
 
 
@@ -471,6 +489,8 @@ class TickResult:
     uncertainty_kwh: float
     cutoff: bool = False
     standby_w_now: float = SEED_STANDBY_W
+    energy_reading_valid: bool = True
+    standby_capped: bool = False
 
 
 def capacity_kwh(volume_l: float, setpoint_c: float, cold_in_c: float) -> float:
@@ -552,6 +572,63 @@ def counter_delta(
             return 0.0, baseline
         return 0.0, reading
     return reading - baseline, reading
+
+
+@dataclass(frozen=True)
+class _EnergyTick:
+    delta: float
+    baseline: float | None
+    baseline_iso: str
+    valid: bool
+    suspect: float | None = None
+    suspect_iso: str = ""
+    heating_min: float = 0.0
+
+
+def _resolve_energy(state: TankState, inputs: TickInputs) -> _EnergyTick:
+    reading = inputs.energy_counter_kwh
+    baseline = state.energy_baseline_kwh
+    baseline_iso = state.energy_baseline_iso or state.last_tick_iso
+    elapsed = max(0.0, inputs.elapsed_s) / 60
+    heating_min = state.energy_heating_min
+    if inputs.heating_on is True or (state.heating_prev is True and inputs.heating_on is False):
+        heating_min += elapsed
+    if reading is None:
+        return _EnergyTick(
+            0.0,
+            baseline,
+            baseline_iso,
+            False,
+            state.energy_suspect_kwh,
+            state.energy_suspect_iso,
+            heating_min,
+        )
+    if baseline is None:
+        return _EnergyTick(0.0, reading, inputs.now_iso, True)
+    delta = reading - baseline
+    # Allow report lag, unobserved time, or a coarse step backed by sustained
+    # element activity. The margin covers actual versus nominal power.
+    rated = inputs.rated_power_kw
+    span = _span_minutes(baseline_iso, inputs.now_iso, elapsed)
+    rate = rated * 1.25 / 60 if rated and rated > 0 else math.inf
+    max_delta = rate * max(ENERGY_REPORT_LAG_MIN, span, heating_min)
+    if delta >= 0.0 and delta <= max_delta:
+        return _EnergyTick(
+            delta, reading, inputs.now_iso, True, heating_min=0.0 if delta else heating_min
+        )
+    if -COUNTER_ROLLBACK_TOL_KWH < delta < 0:
+        return _EnergyTick(0.0, baseline, inputs.now_iso, True, heating_min=heating_min)
+    suspect = state.energy_suspect_kwh
+    since_suspect = _span_minutes(state.energy_suspect_iso, inputs.now_iso, span)
+    if (
+        suspect is not None
+        and inputs.now_iso != state.energy_suspect_iso
+        and 0 < reading - suspect <= rate * max(ENERGY_REPORT_LAG_MIN, since_suspect)
+    ):
+        # The new scale is stable. Its unmeasurable transition cannot learn.
+        return _EnergyTick(reading - suspect, reading, inputs.now_iso, False)
+    first_suspect = state.energy_suspect_iso if reading == suspect else inputs.now_iso
+    return _EnergyTick(0.0, baseline, baseline_iso, False, reading, first_suspect, heating_min)
 
 
 def water_delta(
@@ -751,6 +828,8 @@ def learn_from_cycle(
     """
     if not state.calibrated or not state.cycle_clean or cycle_hours <= 0:
         return state
+    if state.cycle_standby_capped and state.cycle_standby_kwh is None:
+        return state  # A pre-upgrade partial interval cannot recover its clipped loss.
     standby_over_cycle = _standby_over_cycle_kwh(state, cycle_hours)
 
     if cycle_hours < LEARN_MIN_CYCLE_HOURS:
@@ -829,6 +908,8 @@ def learn_from_cutoff(
 
 def _standby_over_cycle_kwh(state: TankState, cycle_hours: float) -> float:
     """Standing loss the current params attribute to the cycle so far (kWh)."""
+    if state.cycle_standby_kwh is not None:
+        return state.cycle_standby_kwh
     return (state.standby_w * cycle_hours + state.standby_w_per_k * state.cycle_cold_kh) / 1000.0
 
 
@@ -849,6 +930,8 @@ def _attribute_residual(
     ``extra_losses_kwh`` is recomputed from the *clamped* new params, so a clamp
     can't fake a correction.
     """
+    if state.cycle_standby_capped:
+        return state, 0.0  # The cycle's degree-hours no longer represent a linear loss.
     delta_t = max(params.setpoint_c - params.cold_in_c, 1.0)
     buckets = state.cycle_hot_liters_by_bucket
     if len(buckets) != N_DAYPARTS or state.cycle_liters < LEARN_MIN_LITERS:
@@ -877,6 +960,16 @@ def _attribute_residual(
     new_slope = _clamp(
         state.standby_w_per_k + step * s_cold * x_cold, STANDBY_W_PER_K_MIN, STANDBY_W_PER_K_MAX
     )
+    candidate_peak = new_base + new_slope * state.cycle_max_cold_k
+    if candidate_peak > STANDBY_EFFECTIVE_MAX_W:
+        previous_peak = state.standby_w + state.standby_w_per_k * state.cycle_max_cold_k
+        admissible = 0.0
+        if previous_peak < STANDBY_EFFECTIVE_MAX_W:
+            admissible = (STANDBY_EFFECTIVE_MAX_W - previous_peak) / (
+                candidate_peak - previous_peak
+            )
+        new_base = state.standby_w + admissible * (new_base - state.standby_w)
+        new_slope = state.standby_w_per_k + admissible * (new_slope - state.standby_w_per_k)
     extra = (
         sum((new - old) * x for new, old, x in zip(new_profile, profile, x_hot, strict=True))
         + (new_base - state.standby_w) * x_base
@@ -927,7 +1020,14 @@ def rebind_sources(state: TankState, energy_source: str, water_source: str) -> T
     if state.energy_source != energy_source:
         updates["energy_source"] = energy_source
         if state.energy_source:
-            updates.update(energy_baseline_kwh=None, cycle_clean=False)
+            updates.update(
+                energy_baseline_kwh=None,
+                energy_baseline_iso="",
+                energy_suspect_kwh=None,
+                energy_suspect_iso="",
+                energy_heating_min=0.0,
+                cycle_clean=False,
+            )
     if state.water_source != water_source:
         updates["water_source"] = water_source
         if state.water_source:
@@ -939,6 +1039,10 @@ def rebind_sources(state: TankState, energy_source: str, water_source: str) -> T
                 water_missing_since_iso="",
                 pending_fallback_kwh=0.0,
                 deferred_water_fallback_kwh=None,
+                water_suspect_l=None,
+                water_suspect_iso="",
+                fallback_free_deficit_kwh=None,
+                fallback_free_cycle_kwh=None,
                 cycle_clean=False,
             )
     return replace(state, **updates) if updates else state
@@ -963,6 +1067,9 @@ class _WaterTick:
     pending_kwh: float
     missing_since_iso: str = ""
     deferred_kwh: float | None = None
+    suspect_l: float | None = None
+    suspect_iso: str = ""
+    reconciled_kwh: float | None = None
 
 
 def _resolve_draw(
@@ -1024,7 +1131,10 @@ def _resolve_draw(
             0.0, "none", True, 0.0, reading, now_iso, reading_changed_iso, cadence, 0.0
         )
     if reading is not None:
-        span_min = _water_span_minutes(state, inputs, elapsed_min)
+        span_inputs = inputs
+        if reading == state.water_suspect_l and state.water_suspect_iso:
+            span_inputs = replace(inputs, now_iso=state.water_suspect_iso)
+        span_min = _water_span_minutes(state, span_inputs, elapsed_min)
         delta, _ = water_delta(state.water_baseline_l, reading, span_min)
         # The meter's own interval for this step (None without a change stamp).
         between = (
@@ -1047,7 +1157,18 @@ def _resolve_draw(
                 if delta > 0
                 else (state.water_changed_iso or reading_changed_iso)
             )
-            return _WaterTick(draw, "meter", True, hot, reading, now_iso, changed_iso, cadence, 0.0)
+            return _WaterTick(
+                draw,
+                "meter",
+                True,
+                hot,
+                reading,
+                now_iso,
+                changed_iso,
+                cadence,
+                0.0,
+                reconciled_kwh=raw if state.pending_fallback_kwh > 0 else None,
+            )
         raw_delta = reading - state.water_baseline_l
         if raw_delta > 0 and between is not None:
             own_span = min(between, WATER_RATE_WINDOW_MIN)
@@ -1055,18 +1176,41 @@ def _resolve_draw(
                 # Impossible over the current span, plausible over the meter's own
                 # interval → it publishes in batches: learn that cadence.
                 cadence = max(cadence, own_span)
-        # A misread breaks reconciliation with the old baseline. Charge the
-        # estimate we were holding back and drop the already-charged pending.
+        # Keep the last trusted total through an isolated misread. If a
+        # second reading corroborates a different scale, re-baseline without
+        # applying that discontinuity. A recovered old scale still reconciles.
+        suspect = state.water_suspect_l
+        suspect_span = _span_minutes(state.water_suspect_iso, now_iso, elapsed_min)
+        if (
+            suspect is not None
+            and now_iso != state.water_suspect_iso
+            and 0 < reading - suspect <= MAX_PLAUSIBLE_FLOW_LPM * max(1.0, suspect_span)
+        ):
+            return _WaterTick(
+                fallback + deferred,
+                "fallback",
+                False,
+                0.0,
+                reading,
+                now_iso,
+                reading_changed_iso,
+                cadence,
+                0.0,
+            )
+        estimate = fallback + deferred
+        first_suspect = state.water_suspect_iso if reading == suspect else now_iso
         return _WaterTick(
-            fallback + deferred,
+            estimate,
             "fallback",
             False,
             0.0,
-            reading,
-            now_iso,
-            reading_changed_iso,
+            state.water_baseline_l,
+            state.water_baseline_iso,
+            state.water_changed_iso,
             cadence,
-            0.0,
+            state.pending_fallback_kwh + estimate,
+            suspect_l=reading,
+            suspect_iso=first_suspect,
         )
     # No reading. A short gap is a blip — draw nothing and let the cumulative meter
     # catch up. Accrue each estimate at the occupancy and standby observed for
@@ -1100,6 +1244,8 @@ def _resolve_draw(
             state.pending_fallback_kwh,
             missing_since,
             deferred + fallback,
+            state.water_suspect_l,
+            state.water_suspect_iso,
         )
     fallback += deferred
     return _WaterTick(
@@ -1114,6 +1260,8 @@ def _resolve_draw(
         state.pending_fallback_kwh + fallback,
         missing_since,
         0.0,
+        state.water_suspect_l,
+        state.water_suspect_iso,
     )
 
 
@@ -1161,9 +1309,8 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
     standby_w_now = standby_w_at(state, ambient)
 
     # Energy in (cumulative counter delta; rollback-tolerant, reset-safe).
-    energy_in, new_energy_baseline = counter_delta(
-        state.energy_baseline_kwh, inputs.energy_counter_kwh
-    )
+    energy_tick = _resolve_energy(state, inputs)
+    energy_in = energy_tick.delta
 
     # Draw + water bookkeeping (meter / fallback / none).
     water = _resolve_draw(state, params, inputs, elapsed_min, hot_fraction, standby_w_now)
@@ -1198,11 +1345,45 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
     # ``hysteresis_kwh`` in total), which is what lets the % converge on the
     # learning ledger before the trip instead of carrying a +3.6-point correction
     # into it.
-    new_deficit = _clamp(state.deficit_kwh + draw_kwh + standby + relax - energy_in, 0.0, capacity)
-    unclamped_before = (
-        state.deficit_kwh if state.cycle_unclamped_kwh is None else state.cycle_unclamped_kwh
+    control_base = state.deficit_kwh
+    cycle_base = _ledger(state)
+    draw_for_balance = draw_kwh
+    gross_draw = draw_kwh
+    fallback_free_deficit = fallback_free_cycle = None
+    if (
+        water.reconciled_kwh is not None
+        and state.fallback_free_deficit_kwh is not None
+        and state.fallback_free_cycle_kwh is not None
+    ):
+        control_base = state.fallback_free_deficit_kwh
+        cycle_base = state.fallback_free_cycle_kwh
+        draw_for_balance = water.reconciled_kwh
+        gross_draw = draw_for_balance - state.pending_fallback_kwh
+    elif water.pending_kwh > 0 and (
+        state.pending_fallback_kwh == 0 or state.fallback_free_deficit_kwh is not None
+    ):
+        # Keep the same physical history with the uncertain draw omitted.
+        # A pre-upgrade provisional amount lacks the unclipped history and
+        # keeps the legacy conservative reconciliation until this gap closes.
+        shadow_control = state.fallback_free_deficit_kwh
+        shadow_cycle = state.fallback_free_cycle_kwh
+        fallback_free_deficit = _clamp(
+            (control_base if shadow_control is None else shadow_control)
+            + standby
+            + relax
+            - energy_in,
+            0.0,
+            capacity,
+        )
+        fallback_free_cycle = _clamp(
+            (cycle_base if shadow_cycle is None else shadow_cycle) + standby - energy_in,
+            -capacity,
+            capacity,
+        )
+    new_deficit = _clamp(
+        control_base + draw_for_balance + standby + relax - energy_in, 0.0, capacity
     )
-    new_unclamped = _clamp(unclamped_before + draw_kwh + standby - energy_in, -capacity, capacity)
+    new_unclamped = _clamp(cycle_base + draw_for_balance + standby - energy_in, -capacity, capacity)
     new_relax = max(0.0, state.cycle_relax_kwh + relax - energy_in)
 
     # Display-only smoothing between counter steps: element on-time × rated power,
@@ -1222,8 +1403,9 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
     # Cycle accumulators including this tick's contributions.
     acc_energy = state.cycle_energy_in_kwh + energy_in
     acc_liters = state.cycle_liters + metered_hot_liters
-    acc_clean = state.cycle_clean and tick_clean
-    acc_gross = state.cycle_gross_kwh + draw_kwh + standby + relax
+    credible_energy = energy_tick.valid or inputs.energy_counter_kwh is None
+    acc_clean = state.cycle_clean and tick_clean and credible_energy
+    acc_gross = max(0.0, state.cycle_gross_kwh + gross_draw + standby + relax)
     buckets = state.cycle_hot_liters_by_bucket
     if len(buckets) != N_DAYPARTS:
         buckets = _ZERO_PROFILE
@@ -1231,12 +1413,24 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
         liters + (metered_hot_liters if index == bucket else 0.0)
         for index, liters in enumerate(buckets)
     )
-    acc_cold = state.cycle_cold_kh + cold_hinge_k(ambient) * elapsed_min / 60.0
+    cold_k = cold_hinge_k(ambient)
+    acc_cold = state.cycle_cold_kh + cold_k * elapsed_min / 60.0
+    standby_capped = state.standby_w + state.standby_w_per_k * cold_k >= STANDBY_EFFECTIVE_MAX_W
+    acc_standby = state.cycle_standby_kwh
+    if acc_standby is not None or not state.cycle_start_iso:
+        acc_standby = (acc_standby or 0.0) + standby
+    heated_since_anchor = inputs.contactor_on is not False and (
+        state.heated_since_anchor or (inputs.contactor_on is True and inputs.heating_on is True)
+    )
 
     # Tick-level bookkeeping applied on every branch.
     base = replace(
         state,
-        energy_baseline_kwh=new_energy_baseline,
+        energy_baseline_kwh=energy_tick.baseline,
+        energy_baseline_iso=energy_tick.baseline_iso,
+        energy_suspect_kwh=energy_tick.suspect,
+        energy_suspect_iso=energy_tick.suspect_iso,
+        energy_heating_min=energy_tick.heating_min,
         water_baseline_l=water.baseline_l,
         water_baseline_iso=water.baseline_iso,
         water_changed_iso=water.changed_iso,
@@ -1244,6 +1438,14 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
         water_missing_since_iso=water.missing_since_iso,
         pending_fallback_kwh=water.pending_kwh,
         deferred_water_fallback_kwh=water.deferred_kwh,
+        water_suspect_l=water.suspect_l,
+        water_suspect_iso=water.suspect_iso,
+        fallback_free_deficit_kwh=fallback_free_deficit,
+        fallback_free_cycle_kwh=fallback_free_cycle,
+        cycle_standby_kwh=acc_standby,
+        cycle_standby_capped=state.cycle_standby_capped or standby_capped,
+        cycle_max_cold_k=max(state.cycle_max_cold_k, cold_k),
+        heated_since_anchor=heated_since_anchor,
         last_tick_iso=inputs.now_iso,
         led_kwh_since_counter=led_since,
         last_ambient_c=ambient,
@@ -1252,11 +1454,16 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
     )
 
     latched = latch_holds(state.anchor_latched, inputs.contactor_on, inputs.heating_on)
-    transition = not latched and should_anchor(
-        inputs.contactor_on,
-        inputs.heating_on,
-        inputs.contactor_on_for_s,
-        inputs.heating_off_for_s,
+    first_anchor = not state.calibrated or not state.last_anchor_iso
+    transition = (
+        not latched
+        and (first_anchor or heated_since_anchor)
+        and should_anchor(
+            inputs.contactor_on,
+            inputs.heating_on,
+            inputs.contactor_on_for_s,
+            inputs.heating_off_for_s,
+        )
     )
 
     if transition:
@@ -1278,8 +1485,8 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
         # with the counter present has a valid baseline from its first tick).
         # With no counter configured the reading is always None and nothing
         # learns — correct, as that balance is missing a whole side.
-        energy_gap = inputs.energy_counter_kwh is None
-        water_gap = inputs.water_counter_l is None
+        energy_gap = not energy_tick.valid
+        water_gap = inputs.water_counter_l is None or water.suspect_l is not None
         counter_gap = energy_gap or water_gap
         cycle_hours = _hours_between(state.cycle_start_iso, inputs.now_iso)
         accumulated = replace(
@@ -1293,10 +1500,22 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
         )
         learned = learn_from_cycle(accumulated, params, cycle_hours, new_unclamped)
         if energy_gap:
-            learned = replace(learned, energy_baseline_kwh=None)
+            learned = replace(
+                learned,
+                energy_baseline_kwh=None,
+                energy_baseline_iso="",
+                energy_suspect_kwh=None,
+                energy_suspect_iso="",
+                energy_heating_min=0.0,
+            )
         if water_gap:
             learned = replace(
-                learned, water_baseline_l=None, water_baseline_iso="", water_changed_iso=""
+                learned,
+                water_baseline_l=None,
+                water_baseline_iso="",
+                water_changed_iso="",
+                water_suspect_l=None,
+                water_suspect_iso="",
             )
         new_state = replace(
             learned,
@@ -1319,6 +1538,12 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
             led_kwh_since_counter=0.0,
             pending_fallback_kwh=0.0,
             deferred_water_fallback_kwh=None,
+            fallback_free_deficit_kwh=None,
+            fallback_free_cycle_kwh=None,
+            cycle_standby_kwh=0.0,
+            cycle_standby_capped=False,
+            cycle_max_cold_k=0.0,
+            heated_since_anchor=False,
         )
         shown = 0.0
         sigma = SIGMA_MIN_KWH
@@ -1345,8 +1570,9 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
         # Both sides of the balance must be accounted for before a cut-off may
         # settle: a missing energy reading, or a water reading we're still
         # waiting on ("none"), would leave its energy out of the ledger.
-        counters_ready = inputs.energy_counter_kwh is not None and (
-            inputs.water_counter_l is not None or draw_source == "fallback"
+        counters_ready = energy_tick.valid and (
+            (inputs.water_counter_l is not None and water.suspect_l is None)
+            or (inputs.water_counter_l is None and draw_source == "fallback")
         )
         new_state, cutoff_settled = _advance_cutoff(
             new_state, state, params, inputs, capacity, counters_ready
@@ -1371,6 +1597,8 @@ def apply_tick(state: TankState, params: TankParams, inputs: TickInputs) -> Tick
         uncertainty_kwh=sigma,
         cutoff=cutoff_settled,
         standby_w_now=standby_w_now,
+        energy_reading_valid=energy_tick.valid,
+        standby_capped=standby_capped,
     )
 
 
@@ -1463,6 +1691,7 @@ def _advance_cutoff(
         return replace(new_state, cutoff_pending_iso=""), False
     learned, extra = learn_from_cutoff(new_state, params, cycle_hours, _ledger(new_state))
     ledger = _clamp(_ledger(new_state) + extra, -capacity, capacity)
+    shadow = new_state.fallback_free_deficit_kwh
     lift = max(0.0, new_state.cycle_display_lift_kwh - extra)
     sigma = uncertainty_kwh(learned.residual_ratio, learned.cycle_gross_kwh)
     led_since = new_state.led_kwh_since_counter
@@ -1472,6 +1701,9 @@ def _advance_cutoff(
         cycle_unclamped_kwh=ledger,
         cycle_display_lift_kwh=lift,
         deficit_kwh=_clamp(max(new_state.deficit_kwh, sigma), 0.0, capacity),
+        fallback_free_deficit_kwh=None
+        if shadow is None
+        else _clamp(max(shadow, sigma), 0.0, capacity),
         cutoff_pending_iso="",
         last_cutoff_iso=inputs.now_iso,
     )

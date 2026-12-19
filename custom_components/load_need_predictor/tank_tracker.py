@@ -629,6 +629,7 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
                 inputs.energy_counter_kwh is not None
                 and inputs.heating_on is not None
                 and inputs.contactor_on is not None
+                and tick.energy_reading_valid
                 and (not cfg.water_total_entity or tick.draw_source == "meter")
             ),
         )
@@ -709,6 +710,8 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
             warnings.append("Water consumption uses an occupancy fallback")
         if inputs.energy_counter_kwh is None:
             warnings.append("Heating energy counter unavailable")
+        elif not tick.energy_reading_valid:
+            warnings.append("Heating counter discontinuity, reading excluded")
         if inputs.water_counter_l is None:
             warnings.append("Water counter unavailable")
         if tick.uncertainty_kwh > tick.capacity_kwh * 0.10:
@@ -777,6 +780,7 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
                 ),
                 previous_cycle_clean=(
                     previous.cycle_clean
+                    and tick.energy_reading_valid
                     and tick.draw_source != "fallback"
                     and inputs.energy_counter_kwh is not None
                     and inputs.water_counter_l is not None
@@ -817,7 +821,9 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
                     if inputs.water_counter_l is not None and tick.draw_source != "fallback"
                     else "unavailable"
                 ),
-                energy_available=inputs.energy_counter_kwh is not None,
+                energy_available=inputs.energy_counter_kwh is not None
+                and tick.energy_reading_valid,
+                standby_capped=tick.standby_capped,
             ),
         )
         self._load.tank_observations[sid] = updated

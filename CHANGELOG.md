@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.17.1 — 2026-12-19
+
+- Require fresh heating evidence before a repeat full-tank anchor. Protect meter
+  baselines from spikes, reconcile fallback estimates and cap standing loss corrections.
+- Restore load and price state independently, recover missed jobs, guard retries
+  against manual target changes and support cumulative runtime statistics.
+- Keep local and settled prices available through stale Wattcast issues. Batch
+  price history reads, avoid redundant mapping fits and compare common delivery
+  hours across DST changes. Include quarter-hour and two-hour window errors.
+
 ## 0.17.0 — 2026-12-17
 
 - Publish a 72-hour, version 2 tank forecast with current charge, occupancy,

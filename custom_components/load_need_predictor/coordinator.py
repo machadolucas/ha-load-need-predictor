@@ -45,9 +45,7 @@ from .models import LoadConfig, load_config_from_data
 from .occupancy import async_count_residents_home, async_guest_equivalents
 from .persistence import (
     PredictorStore,
-    model_from_dict,
     model_to_dict,
-    tank_from_dict,
     tank_to_dict,
 )
 from .predictor import (
@@ -70,11 +68,14 @@ from .predictor import (
     refit_occupancy_params,
     rolling_mae,
 )
+from .recovery import clear_retry, instant, record_attempt, restore_job, target_value
 from .reserve import ReserveState
+from .restore import checked, restore_load
 from .runtime import LoadNeedPredictorConfigEntry
 from .statistics_source import (
     async_commanded_minutes,
     async_daily_delivered_kwh,
+    async_runtime_energy,
     async_statistic_change,
     capture_window,
 )
@@ -177,6 +178,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         # update_interval=None → on-demand only; the jobs trigger refreshes.
         super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=None)
         self._store = PredictorStore(hass, entry.entry_id)
+        self.jobs: dict[str, dict] = {}
         self.models: dict[str, ModelState] = {}
         self.training: dict[str, list[dict]] = {}
         self.eval_errors: dict[str, list[float]] = {}
@@ -201,12 +203,23 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
     async def async_load_runtime(self) -> None:
         """Load persisted model state + training rows from the Store."""
         data = await self._store.async_load()
+        configs = self.load_configs()
+        data = (
+            {
+                sid: value
+                for sid, value in data.items()
+                if sid in configs and isinstance(value, dict)
+            }
+            if isinstance(data, dict)
+            else {}
+        )
+        for sid, cfg in configs.items():
+            self.jobs[sid] = restore_job(
+                data.get(sid, {}).get("job"), dt_util.utcnow(), cfg.target_number_entity
+            )
+        self.jobs_new = any("job" not in data.get(sid, {}) for sid in configs)
         for subentry_id, payload in data.items():
-            self.models[subentry_id] = model_from_dict(payload.get("model"))
-            self.training[subentry_id] = list(payload.get("training", []))
-            self.eval_errors[subentry_id] = list(payload.get("eval", []))
-            if (tank := payload.get("tank")) and (restored := tank_from_dict(tank)) is not None:
-                self.tanks[subentry_id] = restored
+            restore_load(self, subentry_id, payload)
             if isinstance(observations := payload.get("tank_observations"), dict):
                 self.tank_observations[subentry_id] = observations
             if isinstance(reserve := payload.get("tank_reserve"), dict):
@@ -217,7 +230,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         # unpushed recomputation — unless the load now targets another entity.
         configs = self.load_configs()
         for subentry_id, payload in data.items():
-            published = PublishedTarget.from_dict(payload.get("published"))
+            published = checked(PublishedTarget.from_dict, payload.get("published"))
             cfg = configs.get(subentry_id)
             attempt = payload.get("last_push")
             if (
@@ -240,6 +253,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         self._prune_tank_observations()
         return {
             subentry_id: {
+                "job": dict(self.jobs.get(subentry_id, {})),
                 "model": model_to_dict(self.models.get(subentry_id, default_model_state())),
                 "training": self.training.get(subentry_id, []),
                 "eval": self.eval_errors.get(subentry_id, []),
@@ -279,8 +293,12 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         from .tank_observation import prune_observation
 
         now_iso = dt_util.utcnow().isoformat()
-        for sid, saved in self.tank_observations.items():
-            self.tank_observations[sid] = prune_observation(saved, now_iso)
+        for sid, saved in list(self.tank_observations.items()):
+            try:
+                self.tank_observations[sid] = prune_observation(saved, now_iso)
+            except (TypeError, ValueError, AttributeError, KeyError, OverflowError):
+                _LOGGER.warning("Ignoring malformed tank observation history")
+                self.tank_observations.pop(sid, None)
 
     def async_persist(self) -> None:
         """Schedule a debounced save of the model + training state.
@@ -397,7 +415,9 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
 
     # ── daily jobs (driven by jobs.py) ─────────────────────────────────────────
 
-    async def async_predict_and_push(self, only: str | None = None) -> bool:
+    async def async_predict_and_push(
+        self, only: str | None = None, *, scheduled: bool = False, recovery: bool = False
+    ) -> bool:
         """Forecast each load, push the target, and record the prediction row.
 
         ``only`` restricts the work to a single subentry (used by the per-load
@@ -423,11 +443,44 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
             for subentry_id, cfg in self.load_configs().items():
                 if only is not None and subentry_id != only:
                     continue
+                job = self.jobs.setdefault(
+                    subentry_id, restore_job(None, now, cfg.target_number_entity)
+                )
+                today = now.date().isoformat()
+                scheduled_job = scheduled or recovery
+                if scheduled_job and (
+                    job.get("predict") == today or (not recovery and job.get("attempt") == today)
+                ):
+                    continue
+                target = cfg.target_number_entity
+                current = target_value(self.hass, target)
+                previous = self._published.get(subentry_id)
+                expected = (
+                    current if current is not None else previous.minutes if previous else None
+                )
+                if recovery:
+                    retry = job.get("attempt") == today
+                    deadline = instant(job.get("retry_at"))
+                    if retry and (not deadline or dt_util.utcnow() < deadline):
+                        continue
+                    expected = (
+                        job.get("expected") if retry else previous.minutes if previous else None
+                    )
+                    if target and current is not None and current != expected:
+                        clear_retry(job)
+                        job["attempt"] = today
+                        continue
                 try:
-                    ok = await self._predict_one(subentry_id, cfg, now)
+                    ok = await self._predict_one(
+                        subentry_id, cfg, now, **({"guard": (target, expected)} if recovery else {})
+                    )
                 except Exception:  # noqa: BLE001 - one broken load must not stop the rest
                     _LOGGER.exception("Predict failed for load %s", subentry_id)
                     ok = False
+                if scheduled_job:
+                    record_attempt(job, now, ok, expected)
+                elif ok:
+                    clear_retry(job)
                 all_ok = all_ok and ok
             self.async_persist()
         # Outside the lock: the refresh only reads, and the cache makes it cheap.
@@ -470,7 +523,9 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         start = dt_util.parse_datetime(start_iso) if start_iso else None
         return start is not None and dt_util.as_local(start).date() == dt_util.as_local(now).date()
 
-    async def _predict_one(self, subentry_id: str, cfg: LoadConfig, now: datetime) -> bool:
+    async def _predict_one(
+        self, subentry_id: str, cfg: LoadConfig, now: datetime, *, guard=None
+    ) -> bool:
         """Predict + push one load; True unless an attempted push failed."""
         today = dt_util.as_local(now).date().isoformat()
         state = self.model_for(subentry_id)
@@ -512,6 +567,8 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
 
         pushed = None
         if target := cfg.target_number_entity:
+            if guard and (target, target_value(self.hass, target)) != guard:
+                return False
             pushed = await async_push_target(self.hass, target, plan.minutes)
             self._last_push[subentry_id] = (target, pushed)
             previous = self._published.get(subentry_id)
@@ -567,7 +624,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
             return None
         return await async_commanded_minutes(self.hass, cfg.controlled_switch_entity, start, end)
 
-    async def async_capture_and_log(self) -> None:
+    async def async_capture_and_log(self, *, scheduled_at: datetime | None = None) -> None:
         """Read each load's actual delivery, complete its row, and calibrate.
 
         The window is ``capture_window(now)`` — the day ending at the last
@@ -581,6 +638,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
             if self._closing:
                 return
             now = dt_util.utcnow()
+            now = scheduled_at or now
             start, end = capture_window(now)
             today = dt_util.as_local(now).date().isoformat()
             for subentry_id, cfg in self.load_configs().items():
@@ -590,11 +648,11 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
                 # never train twice. Missing readings remain retryable.
                 row = self._row_for_date(self.training.get(subentry_id, []), today)
                 if row is not None and row.get("actual_kwh") is not None:
+                    self.jobs[subentry_id]["capture"] = today
                     continue
                 try:
-                    actual_kwh = await async_daily_delivered_kwh(
-                        self.hass, cfg.delivered_energy_entity, start, end
-                    )
+                    self.jobs[subentry_id]["capture_attempt"] = dt_util.utcnow().isoformat()
+                    actual_kwh = await self._delivery(cfg, start, end)
                     # Switch on-time over the same window tells us whether the
                     # scheduler actually ran the ask — so the gain only learns
                     # from days the meter reflects true demand, not a price-driven
@@ -613,10 +671,19 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
                         window=(start, end),
                         snapshot_at=dt_util.utcnow(),
                     )
+                    if actual_kwh is not None:
+                        self.jobs[subentry_id]["capture"] = today
                 except Exception:  # noqa: BLE001 - one broken load must not stop the rest
                     _LOGGER.exception("Capture failed for load %s", subentry_id)
             self.async_persist()
         await self.async_refresh()
+
+    async def _delivery(self, cfg, start, end):
+        if cfg.delivered_runtime_entity:
+            return await async_runtime_energy(
+                self.hass, cfg.delivered_runtime_entity, start, end, cfg.rated_power_kw
+            )
+        return await async_daily_delivered_kwh(self.hass, cfg.delivered_energy_entity, start, end)
 
     # ── training-row management ────────────────────────────────────────────────
 
@@ -701,6 +768,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         if row is None:  # capture without a prior prediction (e.g. fresh install)
             row = {"date": date, "predicted_kwh": None, "predicted_minutes": None}
             rows.append(row)
+            rows.sort(key=lambda r: r["date"])
             del rows[:-MAX_TRAINING_ROWS]
 
         # Energy-balance snapshot: the live tank's control ledger at capture
@@ -710,6 +778,8 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         if window is not None:
             row["capture_window_start"] = window[0].isoformat()
             row["capture_window_end"] = window[1].isoformat()
+        if window and snapshot_at and abs(snapshot_at - window[1]) > ENERGY_BALANCE_TOL:
+            tank_end = None
         if tank_end is not None:
             row["tank_deficit_end_kwh"] = round(tank_end, 3)
             row["tank_deficit_end_at"] = (snapshot_at or dt_util.utcnow()).isoformat()

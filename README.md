@@ -239,6 +239,11 @@ The estimate uses:
   only grows once cycles at different temperatures disagree with a constant. No
   outdoor sensor configured ⇒ no cold term.
 
+After the first calibration the tracker requires new heating evidence before
+another full reading. An idle relay cycle on its own cannot reset the estimate.
+Suspect counter jumps are quarantined. During water outages the tracker
+reconciles the fallback estimate against the returning meter, including refunds.
+
 **What "100 %" actually means.** When the contactor is commanded *on* but the
 heating-active detector shows the element *idle* for a sustained spell, the
 tank's own thermostat has just tripped — the model anchors its energy balance
@@ -487,7 +492,7 @@ MAE.
 |---|---|
 | `source` | the primary source |
 | `known_until` | where real prices end |
-| `stale`, `cache_age_h` | whether the cache is stale, and its age in hours |
+| `stale`, `wattcast_stale`, `cache_age_h` | Whether the published feed is stale, whether Wattcast is stale, and its cache age in hours. Settled prices and usable local forecasts survive a Wattcast outage. |
 | `wattcast_made_at` | when Wattcast issued the cached forecast |
 | `fetch_error` | the last fetch error |
 | `retail_mapping` | slope, base, pairs and fit MAE |
@@ -721,3 +726,13 @@ tracking and normal load/save operations even if tank tracking is disabled.
 ## License
 
 MIT © Lucas Machado
+
+
+### Recovery and delivery statistics
+
+The hub checks every five minutes for missed daily work. A failed scheduled push
+gets up to three retries after 5, 15 and 30 minutes. Recovery checks the linked
+target and its value again before pushing, preserving manual changes. A
+configured cumulative runtime counter takes precedence for delivery statistics.
+Use a duration sensor with recorder change statistics convertible to hours.
+Optional temperatures used only for logging appear in diagnostics.

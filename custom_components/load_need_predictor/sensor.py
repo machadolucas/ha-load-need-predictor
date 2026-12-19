@@ -380,6 +380,7 @@ class PriceForecastSensor(ForecastEntity, SensorEntity):
             "source": result.source,
             "known_until": result.known_until,
             "stale": result.stale,
+            "wattcast_stale": result.wattcast_stale,
             "wattcast_made_at": result.wattcast_made_at,
             "cache_age_h": result.cache_age_h,
             "fetch_error": result.fetch_error,

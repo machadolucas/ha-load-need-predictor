@@ -18,6 +18,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import (
+    DurationConverter,
     EnergyConverter,
     TemperatureConverter,
     VolumeConverter,
@@ -71,6 +72,7 @@ _IDLE = frozenset(
 _UNCERTAIN = frozenset({"error"})
 _FIELDS = {
     "delivered_energy_entity": "energy",
+    "delivered_runtime_entity": "duration",
     "water_total_entity": "volume",
     "heating_active_entity": "binary",
     "controlled_switch_entity": "binary",
@@ -155,6 +157,8 @@ def _problem(hass: HomeAssistant, source: _Source) -> str | None:
     unit = state.attributes.get("unit_of_measurement")
     if source.kind == "humidity" and (unit != "%" or not 0 <= number <= 100):
         return "expected relative humidity in % between 0 and 100"
+    if source.kind == "duration" and unit not in DurationConverter.VALID_UNITS:
+        return "runtime unit is missing or unsupported"
     if source.kind == "energy" and unit not in EnergyConverter.VALID_UNITS:
         return "energy unit is missing or unsupported"
     if source.kind == "volume":
@@ -174,6 +178,7 @@ def source_health_warnings(hass: HomeAssistant, cfg: LoadConfig) -> list[str]:
     return list(
         dict.fromkeys(
             f"Configured source {source.entity_id}: {problem}"
+            + (" (diagnostic only)" if source.field == "supply_temp_entity" else "")
             for source in _sources(cfg)
             if (problem := _problem(hass, source)) is not None
         )
@@ -240,7 +245,7 @@ class SourceHealthMonitor:
                 issue_id = _issue_id(self.entry.entry_id, sid, source)
                 current.add(issue_id)
                 problem = _problem(self.hass, source)
-                if problem is None:
+                if problem is None or source.field == "supply_temp_entity":
                     self._failing_since.pop(issue_id, None)
                     ir.async_delete_issue(self.hass, DOMAIN, issue_id)
                     continue

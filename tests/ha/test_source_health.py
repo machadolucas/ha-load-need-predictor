@@ -227,3 +227,14 @@ async def test_existing_persistent_issue_survives_monitor_reload(hass: HomeAssis
     reloaded = SourceHealthMonitor(hass, entry)
     reloaded._check(now + SOURCE_ISSUE_GRACE)
     assert len(_issues(hass)) == 1
+
+
+async def test_supply_temperature_is_advisory_only(hass):
+    entry = _entry(hass, supply_temp_entity="sensor.optional_temperature")
+    monitor = SourceHealthMonitor(hass, entry)
+    now = dt_util.utcnow()
+    monitor._check(now)
+    monitor._check(now + SOURCE_ISSUE_GRACE)
+    assert not _issues(hass)
+    cfg = load_config_from_data({"supply_temp_entity": "sensor.optional_temperature"})
+    assert "diagnostic only" in source_health_warnings(hass, cfg)[0]

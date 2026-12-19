@@ -196,3 +196,21 @@ async def async_commanded_minutes(
     if not states or all(s.state in ("unknown", "unavailable") for s in states):
         return None
     return _on_minutes(states, start, end)
+
+
+async def async_runtime_energy(
+    hass: HomeAssistant, entity_id: str, start: datetime, end: datetime, rated_kw: float
+) -> float | None:
+    """Normalize a cumulative duration statistic before converting to equivalent kWh."""
+    from homeassistant.util.unit_conversion import DurationConverter
+
+    state = hass.states.get(entity_id)
+    if (
+        not state
+        or state.attributes.get("unit_of_measurement") not in DurationConverter.VALID_UNITS
+    ):
+        return None
+    hours = await async_statistic_change(hass, entity_id, start, end, {"duration": "h"})
+    if hours is None or not 0 <= hours <= (end - start).total_seconds() / 3600 + 1 / 60:
+        return None
+    return hours * rated_kw

@@ -72,7 +72,7 @@ class ReserveState:
                 sample.weight(datetime.now(UTC))
                 if not all(math.isfinite(x) and x >= 0 for x in (sample.kwh, sample.hours)):
                     return cls()
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError, AttributeError):
             return cls()
         return state
 

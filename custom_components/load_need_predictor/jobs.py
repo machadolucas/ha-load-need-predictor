@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable
+from datetime import timedelta
 
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.event import async_track_time_change, async_track_time_interval
+from homeassistant.util import dt as dt_util
 
 from .const import CONF_CAPTURE_TIME, CONF_PREDICT_TIME, DEFAULT_CAPTURE_TIME, DEFAULT_PREDICT_TIME
+from .recovery import instant
 from .runtime import LoadNeedPredictorConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
@@ -37,6 +40,7 @@ class PredictorJobs:
     def __init__(self, hass: HomeAssistant, entry: LoadNeedPredictorConfigEntry) -> None:
         self.hass = hass
         self.entry = entry
+        self._recovery = None
         self._unsubs: list[callable] = []
 
     @callback
@@ -52,9 +56,56 @@ class PredictorJobs:
             async_track_time_change(self.hass, self._handle_capture, hour=ch, minute=cm, second=cs)
         )
 
+        self._recovery = async_track_time_interval(self.hass, self._recover, timedelta(minutes=5))
+
+    async def _recover(self, now):
+        """Recover missed work only after a load has actually been configured."""
+        runtime = self.entry.runtime_data
+        if runtime.load.jobs_new:
+            runtime.load.async_persist()
+            runtime.load.jobs_new = False
+        local = dt_util.as_local(now)
+
+        def due(key, default):
+            h, m, s = _parse_time(self.entry.data.get(key, default))
+            return local.replace(hour=h, minute=m, second=s, microsecond=0, fold=0)
+
+        predict = due(CONF_PREDICT_TIME, DEFAULT_PREDICT_TIME)
+        capture = due(CONF_CAPTURE_TIME, DEFAULT_CAPTURE_TIME)
+        if capture > local:
+            capture -= timedelta(days=1)
+        retry_capture = False
+        for sid, job in runtime.load.jobs.items():
+            since = instant(job["since"])
+            day = local.date().isoformat()
+            retry = instant(job.get("retry_at"))
+            if job.get("predict") != day and (
+                (job.get("attempt") != day and since <= predict <= local)
+                or (job.get("attempt") == day and retry and now >= retry)
+            ):
+                await _run_step(
+                    "Recover prediction", runtime.load.async_predict_and_push(sid, recovery=True)
+                )
+            last = instant(job.get("capture_attempt"))
+            if (
+                since <= capture
+                and job.get("capture") != capture.date().isoformat()
+                and (last is None or last < capture or now - last >= timedelta(minutes=30))
+            ):
+                retry_capture = True
+        if retry_capture:
+            await _run_step(
+                "Recover capture", runtime.load.async_capture_and_log(scheduled_at=capture)
+            )
+            if runtime.forecast is not None:
+                await _run_step("Recover prices", runtime.forecast.async_evaluate())
+
     @callback
     def async_shutdown(self) -> None:
         """Cancel all listeners (on unload)."""
+        if self._recovery:
+            self._recovery()
+            self._recovery = None
         while self._unsubs:
             self._unsubs.pop()()
 
@@ -64,7 +115,7 @@ class PredictorJobs:
         runtime = self.entry.runtime_data
         # Each capability is its own step: a failure in one must never skip the
         # other (they only share the wall-clock time).
-        await _run_step("Load predict", runtime.load.async_predict_and_push())
+        await _run_step("Load predict", runtime.load.async_predict_and_push(scheduled=True))
         if runtime.forecast is not None:
             await _run_step("Price forecast build", runtime.forecast.async_build_forecast())
 
@@ -72,7 +123,7 @@ class PredictorJobs:
         """Capture + calibrate each load, and evaluate past forecasts."""
         _LOGGER.debug("Capture job firing at %s", now)
         runtime = self.entry.runtime_data
-        await _run_step("Load capture", runtime.load.async_capture_and_log())
+        await _run_step("Load capture", runtime.load.async_capture_and_log(scheduled_at=now))
         if runtime.forecast is not None:
             await _run_step("Price forecast evaluation", runtime.forecast.async_evaluate())
 

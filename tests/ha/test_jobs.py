@@ -253,3 +253,84 @@ async def test_job_steps_are_isolated(hass: HomeAssistant) -> None:
     ):
         await jobs._handle_predict(None)  # must not raise
     predict.assert_awaited_once()
+
+
+async def test_job_recovery_respects_manual_target(hass, freezer):
+    from homeassistant.util import dt as dt_util
+
+    freezer.move_to("2026-01-03T14:00:00Z")
+    entry, load = await _setup(hass)
+    sid = next(iter(load.load_configs()))
+    jobs = PredictorJobs(hass, entry)
+    calls = async_mock_service(hass, "number", "set_value")
+    with patch(
+        "custom_components.load_need_predictor.coordinator.async_push_target", return_value=False
+    ):
+        await jobs._handle_predict(dt_util.now())
+    assert load.jobs[sid]["retry_at"]
+    hass.states.async_set("number.lvv_target", "90")
+    freezer.tick(timedelta(minutes=6))
+    await jobs._recover(dt_util.utcnow())
+    assert not calls and "retry_at" not in load.jobs[sid]
+
+
+async def test_retry_after_reload_and_deduplicate_job(hass, freezer):
+    from homeassistant.util import dt as dt_util
+
+    freezer.move_to("2026-01-03T14:00:00Z")
+    entry, load = await _setup(hass)
+    sid = next(iter(load.load_configs()))
+    jobs = PredictorJobs(hass, entry)
+    calls = async_mock_service(hass, "number", "set_value")
+    with patch(
+        "custom_components.load_need_predictor.coordinator.async_push_target", return_value=False
+    ):
+        await jobs._handle_predict(dt_util.now())
+    await hass.config_entries.async_reload(entry.entry_id)
+    jobs = PredictorJobs(hass, entry)
+    freezer.tick(timedelta(minutes=6))
+    await jobs._recover(dt_util.utcnow())
+    await jobs._handle_predict(dt_util.now())
+    assert len(calls) == 1
+    assert "retry_at" not in entry.runtime_data.load.jobs[sid]
+
+
+async def test_invalid_load_sections_do_not_discard_history(hass):
+    entry, load = await _setup(hass)
+    sid = next(iter(load.load_configs()))
+    with patch.object(
+        load._store,
+        "async_load",
+        return_value={
+            sid: {
+                "model": {"gain": "NaN"},
+                "training": [{"date": "2026-01-01", "actual_kwh": 4.0}, None],
+                "tank": {"deficit_kwh": "bad"},
+                "eval": [3.0, None],
+                "tank_observations": {"events": 1},
+            },
+            "old": 42,
+        },
+    ):
+        await load.async_load_runtime()
+    assert load.models[sid].gain == 1.0 and sid not in load.tanks
+    assert load.eval_errors[sid] == [3.0]
+    assert len(load.training[sid]) == 1
+
+
+async def test_runtime_counter_instead_of_energy(hass):
+    from dataclasses import replace
+
+    _, load = await _setup(hass)
+    sid, cfg = next(iter(load.load_configs().items()))
+    cfg = replace(cfg, delivered_runtime_entity="sensor.runtime")
+    hass.states.async_set("sensor.runtime", "50", {"unit_of_measurement": "h"})
+    with (
+        patch.object(load, "load_configs", return_value={sid: cfg}),
+        patch(
+            "custom_components.load_need_predictor.statistics_source.async_statistic_change",
+            new=AsyncMock(return_value=2.0),
+        ),
+    ):
+        await load.async_capture_and_log()
+    assert load.training[sid][-1]["actual_minutes"] == 120

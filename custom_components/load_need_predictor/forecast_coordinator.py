@@ -32,6 +32,7 @@ import logging
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from math import isfinite
 
 from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.helpers import issue_registry as ir
@@ -62,21 +63,26 @@ from .forecast_source import (
     async_fetch_wattcast,
     async_fit_rows,
     async_hourly_price_rows,
-    async_wind_series_gw,
+    async_wind_intervals_gw,
     current_pair,
-    daily_wind_means_gw,
+    daily_wind_coverage_gw,
     real_price_slots,
     retail_pairs,
 )
 from .models import PriceForecastConfig, price_forecast_config_from_data
 from .persistence import PredictorStore
 from .price_model import FittedModel, describe, fit, mean_abs_error, predict_price
+from .recovery import instant
+from .restore import number, price_rows
 from .runtime import LoadNeedPredictorConfigEntry
 from .spot_forecast import (
     SOURCES,
     RetailMapping,
     WattcastSeries,
+    cheapest_window_regret,
     daily_mean,
+    delivery_hour_vectors,
+    delivery_quarter_vectors,
     fit_intraday_shape,
     fit_retail_mapping,
     hourly_mae,
@@ -84,6 +90,7 @@ from .spot_forecast import (
     prepare_horizon,
     seed_mapping,
     select_primary,
+    shared_hour_scores,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -125,6 +132,7 @@ class ForecastResult:
     source: str | None = None  # primary source in force
     known_until: str | None = None  # end of real prices (forecast starts here)
     stale: bool = False
+    wattcast_stale: bool = False
     wattcast_made_at: str | None = None
     cache_age_h: float | None = None
     fetch_error: str | None = None
@@ -160,7 +168,7 @@ def _iso(when: datetime | None) -> str | None:
 def _parse_iso(value) -> datetime | None:
     if not value:
         return None
-    parsed = dt_util.parse_datetime(str(value))
+    parsed = instant(value)
     return dt_util.as_utc(parsed) if parsed is not None else None
 
 
@@ -222,7 +230,11 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
 
     def __init__(self, hass: HomeAssistant, entry: LoadNeedPredictorConfigEntry) -> None:
         super().__init__(
-            hass, _LOGGER, config_entry=entry, name=f"{DOMAIN}_forecast", update_interval=None
+            hass,
+            _LOGGER,
+            config_entry=entry,
+            name=f"{DOMAIN}_forecast",
+            update_interval=None,
         )
         self._store = PredictorStore(hass, entry.entry_id, ".forecast")
         self._lock = asyncio.Lock()
@@ -235,7 +247,7 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         self.local_daily: dict[str, dict[date, float]] = {}
         self.local_meta: dict[str, dict[date, dict]] = {}
         self._local_checked_at: dict[str, datetime] = {}
-        self._local_updated_at: dict[str, datetime] = {}
+        self._local_updated_at: dict[str, dict[date, datetime]] = {}
         self.wind_clim: dict[str, float | None] = {}
         # HA replaces State objects on change. Reuse the parsed rows across
         # ticks, mapping updates and rebuilds until a new State arrives.
@@ -246,12 +258,15 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         self.fetch: dict[str, _FetchState] = {}
         self.pairs: dict[str, list[list]] = {}
         self.mapping: dict[str, RetailMapping] = {}
+        self._mapping_vat: dict[str, float] = {}
         # Published series + evaluation.
         self.slots: dict[str, list[dict]] = {}
         self.days: dict[str, list[dict]] = {}
         self.primary: dict[str, str] = {}
         self.known_until: dict[str, datetime | None] = {}
-        self._built_end: dict[str, datetime] = {}  # horizon end of the last rebuild
+        self._built_end: dict[str, datetime] = {}
+        self._built_wattcast_stale: dict[str, bool] = {}
+        self._published_stale: dict[str, bool] = {}
         self._fingerprints: dict[str, dict] = {}  # config the loaded state belongs to
         self.log: dict[str, list[dict]] = {}
         self.eval_errors: dict[str, list[float]] = {}
@@ -262,20 +277,41 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         data = await self._store.async_load()
         configs = self.forecast_configs()
         now = dt_util.utcnow()
-        for subentry_id, payload in data.items():
+        for subentry_id, payload in data.items() if isinstance(data, dict) else ():
+            if not isinstance(payload, dict) or subentry_id not in configs:
+                continue
             self.models[subentry_id] = FittedModel.from_dict(payload.get("model"))
-            self.log[subentry_id] = list(payload.get("log", []))
-            self.eval_errors[subentry_id] = list(payload.get("eval", []))
-            self.shape[subentry_id] = dict(payload.get("shape") or {})
-            self.wind_clim[subentry_id] = payload.get("wind_clim")
-            self.pairs[subentry_id] = list(payload.get("pairs", []))
+            self.log[subentry_id] = list(price_rows(payload.get("log")))[-MAX_TRAINING_ROWS:]
+            errors = payload.get("eval")
+            self.eval_errors[subentry_id] = (
+                [v for v in errors if number(v)] if isinstance(errors, list) else []
+            )
+            shape = payload.get("shape")
+            self.shape[subentry_id] = (
+                {k: v for k, v in shape.items() if number(v)} if isinstance(shape, dict) else {}
+            )
+            wind = payload.get("wind_clim")
+            self.wind_clim[subentry_id] = wind if number(wind) else None
+            pairs = payload.get("pairs")
+            self.pairs[subentry_id] = (
+                [
+                    row
+                    for row in pairs
+                    if isinstance(row, list)
+                    and len(row) == 3
+                    and all(map(number, row))
+                    and 0 <= row[0] < 1e13
+                ]
+                if isinstance(pairs, list)
+                else []
+            )
             mapping = RetailMapping.from_dict(payload.get("mapping"))
             if mapping is not None:
                 self.mapping[subentry_id] = mapping
-            cache = payload.get("wattcast") or {}
+            cache = payload.get("wattcast") if isinstance(payload.get("wattcast"), dict) else {}
             self.wattcast[subentry_id] = WattcastSeries.from_dict(cache.get("series"))
             self.fetched_at[subentry_id] = _parse_iso(cache.get("fetched_at"))
-            fetch = payload.get("fetch") or {}
+            fetch = payload.get("fetch") if isinstance(payload.get("fetch"), dict) else {}
             next_fetch = _parse_iso(fetch.get("next_fetch"))
             if next_fetch is not None and next_fetch - now > _MAX_RESTORED_BACKOFF:
                 next_fetch = None
@@ -295,7 +331,8 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
                 # A payload without a fingerprint predates it: adopt, don't wipe.
                 current = _fingerprint(configs[subentry_id])
                 self._invalidate(
-                    subentry_id, {key for key, value in current.items() if stored.get(key) != value}
+                    subentry_id,
+                    {key for key, value in current.items() if stored.get(key) != value},
                 )
         # The config this state now belongs to. Captured here, not re-read at
         # save time: a reconfigure updates the subentry *before* the unload
@@ -430,41 +467,54 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         memo: dict[str, WattcastFetch] = {}
         changed = False
         for subentry_id, cfg in self.forecast_configs().items():
-            fetched = False
-            if not cfg.use_wattcast:
-                ir.async_delete_issue(self.hass, DOMAIN, self._issue_id(subentry_id))
-            elif self._fetch_due(subentry_id, now):
-                outcome = memo.get(cfg.wattcast_zone)
-                if outcome is None:
-                    outcome = await async_fetch_wattcast(self.hass, cfg.wattcast_zone)
-                    memo[cfg.wattcast_zone] = outcome
-                if outcome.series is None:
-                    self._on_fetch_failure(subentry_id, cfg, outcome, now)
-                else:
-                    verdict, reason = self._judge(subentry_id, outcome.series, now)
-                    if verdict == "degraded":
-                        self._on_fetch_degraded(subentry_id, cfg, reason, now)
-                    elif verdict == "unchanged":
-                        self._on_fetch_unchanged(subentry_id, cfg, now)
+            try:
+                fetched = False
+                if not cfg.use_wattcast:
+                    ir.async_delete_issue(self.hass, DOMAIN, self._issue_id(subentry_id))
+                elif self._fetch_due(subentry_id, now):
+                    outcome = memo.get(cfg.wattcast_zone)
+                    if outcome is None:
+                        outcome = await async_fetch_wattcast(self.hass, cfg.wattcast_zone)
+                        memo[cfg.wattcast_zone] = outcome
+                    if outcome.series is None:
+                        self._on_fetch_failure(subentry_id, cfg, outcome, now)
                     else:
-                        self._on_fetch_success(subentry_id, cfg, outcome.series, now)
-                        fetched = True
-                changed = True
-            real_end = self._real_end(subentry_id, cfg)
-            local_changed = False
-            if cfg.weather_entity and (
-                subentry_id in force_local or self._local_refresh_due(subentry_id, now)
-            ):
-                local_changed = await self._refresh_local(subentry_id, cfg, now)
-            if (
-                fetched
-                or local_changed
-                or force_rebuild
-                or real_end != self.known_until.get(subentry_id)
-                or self._expired(subentry_id, cfg, now)
-            ):
-                self._rebuild(subentry_id, cfg, now)
-                changed = True
+                        verdict, reason = self._judge(subentry_id, outcome.series, now)
+                        if verdict == "degraded":
+                            self._on_fetch_degraded(subentry_id, cfg, reason, now)
+                        elif verdict == "unchanged":
+                            self._on_fetch_unchanged(subentry_id, cfg, now)
+                        else:
+                            self._on_fetch_success(subentry_id, cfg, outcome.series, now)
+                            fetched = True
+                    changed = True
+                real_end = self._real_end(subentry_id, cfg)
+                local_changed = False
+                wattcast_stale = cfg.use_wattcast and self._wattcast_stale(subentry_id, now)
+                if cfg.use_wattcast and self._check_issue_health(subentry_id, cfg, now):
+                    changed = True
+                if cfg.weather_entity and (
+                    subentry_id in force_local or self._local_refresh_due(subentry_id, now)
+                ):
+                    try:
+                        local_changed = await self._refresh_local(subentry_id, cfg, now)
+                    except Exception:
+                        _LOGGER.exception(
+                            "Refreshing the local prices failed; keeping other sources"
+                        )
+                        local_changed = self._expire_local(subentry_id, now)
+                if (
+                    fetched
+                    or local_changed
+                    or force_rebuild
+                    or wattcast_stale != self._built_wattcast_stale.get(subentry_id)
+                    or real_end != self.known_until.get(subentry_id)
+                    or self._expired(subentry_id, cfg, now)
+                ):
+                    self._rebuild(subentry_id, cfg, now)
+                    changed = True
+            except Exception:
+                _LOGGER.exception("Price update failed for %s", subentry_id)
         if changed:
             self.async_persist()
             await self.async_refresh()
@@ -475,12 +525,19 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             return True
         if dt_util.as_local(now).date() != dt_util.as_local(checked).date():
             return True
-        updated = self._local_updated_at.get(subentry_id)
-        return bool(
-            self.local_daily.get(subentry_id)
-            and updated is not None
-            and now - updated >= _LOCAL_MAX_STALENESS
+        return any(
+            now - updated >= _LOCAL_MAX_STALENESS
+            for updated in self._local_updated_at.get(subentry_id, {}).values()
         )
+
+    def _expire_local(self, subentry_id: str, now: datetime) -> bool:
+        updated = self._local_updated_at.get(subentry_id, {})
+        expired = [day for day, when in updated.items() if now - when >= _LOCAL_MAX_STALENESS]
+        for day in expired:
+            updated.pop(day)
+            self.local_daily[subentry_id].pop(day, None)
+            self.local_meta[subentry_id].pop(day, None)
+        return bool(expired)
 
     def _expired(self, subentry_id: str, cfg: PriceForecastConfig, now: datetime) -> bool:
         """Whether the published series has aged, independent of any fetch.
@@ -538,8 +595,40 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             state.next_fetch = _next_issue_fetch(fetched_at) if fetched_at else now
         return now >= state.next_fetch
 
+    def _wattcast_stale(self, subentry_id: str, now: datetime) -> bool:
+        fetched = self.fetched_at.get(subentry_id)
+        series = self.wattcast.get(subentry_id)
+        return (
+            fetched is not None and now - fetched > timedelta(hours=WATTCAST_STALE_AFTER_H)
+        ) or (
+            series is not None
+            and series.made_at is not None
+            and now - series.made_at > timedelta(hours=WATTCAST_STALE_AFTER_H + 1)
+        )
+
+    def _check_issue_health(
+        self, subentry_id: str, cfg: PriceForecastConfig, now: datetime
+    ) -> bool:
+        state = self.fetch.get(subentry_id)
+        if state is None:
+            return False
+        changed = False
+        series = self.wattcast.get(subentry_id)
+        if series is not None and series.made_at is not None and state.last_error is None:
+            overdue_since = series.made_at + timedelta(hours=WATTCAST_STALE_AFTER_H + 1)
+            if now > overdue_since:
+                state.failing_since = overdue_since
+                state.last_error = "Wattcast is still serving an old forecast issue"
+                changed = True
+        self._maybe_raise_issue(subentry_id, cfg, state.last_error, now)
+        return changed
+
     def _on_fetch_success(
-        self, subentry_id: str, cfg: PriceForecastConfig, series: WattcastSeries, now: datetime
+        self,
+        subentry_id: str,
+        cfg: PriceForecastConfig,
+        series: WattcastSeries,
+        now: datetime,
     ) -> None:
         state = self.fetch.setdefault(subentry_id, _FetchState())
         if state.failures:
@@ -554,7 +643,11 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         self._update_mapping(subentry_id, cfg, series, now)
 
     def _on_fetch_failure(
-        self, subentry_id: str, cfg: PriceForecastConfig, outcome: WattcastFetch, now: datetime
+        self,
+        subentry_id: str,
+        cfg: PriceForecastConfig,
+        outcome: WattcastFetch,
+        now: datetime,
     ) -> None:
         state = self.fetch.setdefault(subentry_id, _FetchState())
         state.failures += 1
@@ -611,7 +704,11 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         self._maybe_raise_issue(subentry_id, cfg, reason, now)
 
     def _maybe_raise_issue(
-        self, subentry_id: str, cfg: PriceForecastConfig, error: str | None, now: datetime
+        self,
+        subentry_id: str,
+        cfg: PriceForecastConfig,
+        error: str | None,
+        now: datetime,
     ) -> None:
         state = self.fetch.setdefault(subentry_id, _FetchState())
         if state.failing_since and now - state.failing_since >= timedelta(
@@ -639,7 +736,11 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         return f"{_ISSUE_PREFIX}{subentry_id}"
 
     def _update_mapping(
-        self, subentry_id: str, cfg: PriceForecastConfig, series: WattcastSeries, now: datetime
+        self,
+        subentry_id: str,
+        cfg: PriceForecastConfig,
+        series: WattcastSeries,
+        now: datetime,
     ) -> None:
         """Fold new (spot, buy) pairs into the rolling buffer and refit."""
         new: list[tuple[int, float, float]] = []
@@ -654,7 +755,10 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             buffer[ms] = [ms, spot, buy]
         cutoff = (now - timedelta(days=RETAIL_PAIRS_DAYS)).timestamp() * 1000
         rows = sorted((row for row in buffer.values() if row[0] >= cutoff), key=lambda r: r[0])
+        if self._mapping_vat.get(subentry_id) == cfg.vat and rows == self.pairs.get(subentry_id):
+            return
         self.pairs[subentry_id] = rows
+        self._mapping_vat[subentry_id] = cfg.vat
         self.mapping[subentry_id] = fit_retail_mapping(
             [
                 (dt_util.as_local(datetime.fromtimestamp(ms / 1000, tz=UTC)), spot, buy)
@@ -729,7 +833,11 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         rows: list[tuple[float, float, float]] = []
         if cfg.price_entity and cfg.temp_history_entity and cfg.wind_entity:
             rows = await async_fit_rows(
-                self.hass, cfg.price_entity, cfg.temp_history_entity, cfg.wind_entity, cfg.fit_days
+                self.hass,
+                cfg.price_entity,
+                cfg.temp_history_entity,
+                cfg.wind_entity,
+                cfg.fit_days,
             )
         fitted = fit(rows)
         if fitted is not None:
@@ -755,7 +863,7 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         self._local_checked_at[subentry_id] = now
         try:
             wind_daily = (
-                daily_wind_means_gw(await async_wind_series_gw(self.hass, cfg.wind_entity))
+                daily_wind_coverage_gw(await async_wind_intervals_gw(self.hass, cfg.wind_entity))
                 if cfg.wind_entity
                 else {}
             )
@@ -774,27 +882,41 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         today = dt_util.as_local(now).date()
         daily: dict[date, float] = {}
         meta: dict[date, dict] = {}
+        previous = self.local_daily.get(subentry_id, {})
+        previous_meta = self.local_meta.get(subentry_id, {})
+        previous_updates = self._local_updated_at.get(subentry_id, {})
+        updates: dict[date, datetime] = {}
         for offset in range(cfg.forecast_days + 1):
             day = today + timedelta(days=offset)
             temp = temp_daily.get(day)
-            wind = wind_daily.get(day)
+            wind = None
             wind_src = "forecast"
-            if wind is None and clim is not None:
-                wind, wind_src = clim, "climatology"
-            if temp is None or wind is None:
-                continue
-            daily[day] = round(predict_price(model, temp, wind), 5)
-            meta[day] = {"temp": round(temp, 1), "wind_gw": round(wind, 2), "wind_src": wind_src}
-        previous = self.local_daily.get(subentry_id, {})
-        previous_meta = self.local_meta.get(subentry_id, {})
-        if daily:
-            self._local_updated_at[subentry_id] = now
-        elif (updated := self._local_updated_at.get(subentry_id)) is not None and (
-            now - updated < _LOCAL_MAX_STALENESS
-        ):
-            last_day = today + timedelta(days=cfg.forecast_days)
-            daily = {day: price for day, price in previous.items() if today <= day <= last_day}
-            meta = {day: previous_meta[day] for day in daily if day in previous_meta}
+            total, covered, hours = wind_daily.get(day, (0.0, 0, 24))
+            if covered >= hours:
+                wind = total / hours
+            elif clim is not None:
+                wind = (total + (hours - covered) * clim) / hours
+                wind_src = "blended" if covered else "climatology"
+            elif covered >= hours * 0.75:
+                wind = total / covered
+                wind_src = "partial"
+            if temp is not None and wind is not None:
+                price = predict_price(model, temp, wind)
+                if isfinite(price):
+                    daily[day] = round(price, 5)
+                    meta[day] = {
+                        "temp": round(temp, 1),
+                        "wind_gw": round(wind, 2),
+                        "wind_src": wind_src,
+                    }
+                    updates[day] = now
+                    continue
+            updated = previous_updates.get(day)
+            if updated is not None and now - updated < _LOCAL_MAX_STALENESS:
+                daily[day] = previous[day]
+                meta[day] = previous_meta[day]
+                updates[day] = updated
+        self._local_updated_at[subentry_id] = updates
         self.local_daily[subentry_id] = daily
         self.local_meta[subentry_id] = meta
         return daily != previous or meta != previous_meta
@@ -831,13 +953,30 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             local_daily=local_daily,
             shape=shape,
         )
-        vectors = horizon.vectors(tz)
+        wattcast_stale = cfg.use_wattcast and self._wattcast_stale(subentry_id, now)
+        self._built_wattcast_stale[subentry_id] = wattcast_stale
+        vectors = horizon.vectors(tz, allow_wattcast=not wattcast_stale)
         primary = select_primary(self._scores(subentry_id, now), available=vectors.keys())
+        slots = horizon.publish(
+            primary, prefer_local=primary == "local", allow_wattcast=not wattcast_stale
+        )
+        self._published_stale[subentry_id] = False
+        if not slots and wattcast_stale:
+            # Keep cached quotes visible when all fresh sources are missing.
+            # The Scheduler rejects this stale-only series via the feed flag.
+            slots = horizon.publish("wattcast")
+            if slots:
+                primary = "wattcast"
+                self._published_stale[subentry_id] = True
         self.primary[subentry_id] = primary
-        slots = horizon.publish(primary, prefer_local=primary == "local")
         self.slots[subentry_id] = slots
         self.days[subentry_id] = self._day_summaries(subentry_id, slots)
-        self._snapshot(subentry_id, vectors, primary, tz)
+        quarters = (
+            horizon.vectors(tz, allow_wattcast=not wattcast_stale, quarters=True)
+            if (cfg.price_series_entity and vectors)
+            else {}
+        )
+        self._snapshot(subentry_id, vectors, primary, tz, quarter_vectors=quarters)
 
     def _day_summaries(self, subentry_id: str, slots: list[dict]) -> list[dict]:
         per_day: dict[str, list[dict]] = {}
@@ -862,7 +1001,13 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         return out
 
     def _snapshot(
-        self, subentry_id: str, vectors: dict[str, dict[str, list[float | None]]], primary: str, tz
+        self,
+        subentry_id: str,
+        vectors: dict[str, dict[str, list[float | None]]],
+        primary: str,
+        tz,
+        *,
+        quarter_vectors: dict[str, dict[str, list[float | None]]] | None = None,
     ) -> None:
         """Upsert each still-forecast day's per-hour prediction, per source."""
         days = sorted({d for vecs in vectors.values() for d in vecs})
@@ -875,7 +1020,32 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             if not hourly:
                 continue
             entry = self._log_entry(subentry_id, day, tz)
-            entry.setdefault("hourly", {}).update(hourly)
+            if entry.get("actual") is not None or entry.get("frozen"):
+                continue
+            if entry.get("delivery_order"):
+                previous = entry["hourly"]
+                prior_hours = {
+                    i
+                    for vec in previous.values()
+                    for i, value in enumerate(vec)
+                    if value is not None
+                }
+                current_hours = {
+                    i for vec in hourly.values() for i, value in enumerate(vec) if value is not None
+                }
+                if prior_hours - current_hours:
+                    # Once a day's forecast support contracts, keep the same
+                    # earlier vintage for all sources instead of mixing runs.
+                    entry["frozen"] = True
+                    continue
+            entry["delivery_order"] = True
+            entry["hourly"] = hourly
+            if quarter_vectors:
+                entry["quarterly"] = {
+                    src: quarter_vectors[src][day]
+                    for src in hourly
+                    if src in quarter_vectors and day in quarter_vectors[src]
+                }
             entry["daily"] = {
                 src: round(m, 5)
                 for src, vec in entry["hourly"].items()
@@ -909,6 +1079,7 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         # Per-hour vectors are only needed until scored + for a recent window.
         for entry in log[:-HOURLY_LOG_ROWS]:
             entry.pop("hourly", None)
+            entry.pop("quarterly", None)
 
     # ── evaluation ─────────────────────────────────────────────────────────────
 
@@ -922,29 +1093,49 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             for subentry_id, cfg in self.forecast_configs().items():
                 if not cfg.price_entity:
                     continue
+                pending = []
                 for entry in self.log.get(subentry_id, []):
                     if (
                         entry.get("actual") is not None
                         or entry.get("predicted") is None
                         or entry.get("unscorable")
+                        or entry.get("bucket_ms") is None
                     ):
                         continue
-                    bucket_ms = entry.get("bucket_ms")
-                    if bucket_ms is None:
-                        continue
-                    day_start = datetime.fromtimestamp(bucket_ms / 1000, tz=UTC)
-                    # Local midnight to local midnight (wall-clock +1 day), so a
-                    # 25-hour DST day is neither cut short nor — at the 23:55
-                    # capture on the fall-back day — finalised an hour early.
+                    day_start = datetime.fromtimestamp(entry["bucket_ms"] / 1000, tz=UTC)
                     day_end = dt_util.as_utc(dt_util.as_local(day_start) + timedelta(days=1))
-                    if day_end > now:
-                        continue  # day not fully realised yet
-                    rows = await async_hourly_price_rows(
-                        self.hass, cfg.price_entity, day_start, day_end
+                    if day_end <= now:
+                        pending.append((entry, day_start, day_end))
+                if not pending:
+                    continue
+                rows = await async_hourly_price_rows(
+                    self.hass,
+                    cfg.price_entity,
+                    min(day_start for _, day_start, _ in pending),
+                    max(day_end for _, _, day_end in pending),
+                )
+                quotes = [{"start": when, "buy": value} for when, value in rows]
+                delivered = delivery_hour_vectors(quotes, tz)
+                legacy = (
+                    hourly_vectors(quotes, tz)
+                    if any(not entry.get("delivery_order") for entry, _, _ in pending)
+                    else {}
+                )
+                realised_quarters = {}
+                if cfg.price_series_entity and any(
+                    entry.get("quarterly") for entry, _, _ in pending
+                ):
+                    retail = {
+                        start: buy
+                        for start, end, buy in self._real_slots(cfg.price_series_entity)
+                        if end - start == timedelta(minutes=15)
+                    }
+                    realised_quarters = delivery_quarter_vectors(
+                        [{"start": start, "buy": buy} for start, buy in retail.items()], tz
                     )
-                    actual_vec = hourly_vectors(
-                        [{"start": when, "buy": value} for when, value in rows], tz
-                    ).get(entry["date"])
+                for entry, day_start, day_end in pending:
+                    by_date = delivered if entry.get("delivery_order") else legacy
+                    actual_vec = by_date.get(entry["date"])
                     hours = sum(v is not None for v in actual_vec or ())
                     actual = None
                     if hours >= EVAL_MIN_ACTUAL_HOURS:
@@ -987,6 +1178,14 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
                             if src == entry.get("src"):
                                 predicted, actual = pred_mean, actual_mean
                         entry["scores"] = scores
+                        entry["shared_scores"] = shared_hour_scores(
+                            entry.get("hourly") or {},
+                            actual_vec,
+                            min_hours=EVAL_MIN_ACTUAL_HOURS,
+                        )
+                    actual_quarters = realised_quarters.get(entry["date"])
+                    if actual_quarters:
+                        self._score_quarters(entry, actual_quarters)
                     entry["daily_err"] = daily_errors
                     entry["predicted"] = round(predicted, 5)
                     entry["actual"] = round(actual, 5)
@@ -998,12 +1197,30 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             self.async_persist()
             await self.async_refresh()
 
+    @staticmethod
+    def _score_quarters(entry: dict, actual: list[float | None]) -> None:
+        errors = {}
+        regret = {}
+        for src, vector in (entry.get("quarterly") or {}).items():
+            matches = sum(
+                forecast is not None and observed is not None
+                for forecast, observed in zip(vector, actual, strict=False)
+            )
+            if matches < EVAL_MIN_ACTUAL_HOURS * 4:
+                continue
+            if (error := hourly_mae(vector, actual)) is not None:
+                errors[src] = round(error, 5)
+            if (cost := cheapest_window_regret(vector, actual, window_slots=8)) is not None:
+                regret[src] = round(cost, 5)
+        entry["quarterly_scores"] = errors
+        entry["two_hour_window_regret"] = regret
+
     def _scores(self, subentry_id: str, now: datetime) -> dict[str, list[float | None]]:
         """Align scored days across sources, even with missing dates or sources."""
         today = dt_util.as_local(now).date()
         start = today - timedelta(days=_SELECTION_DAYS)
         by_date = {
-            entry["date"]: entry["scores"]
+            entry["date"]: entry.get("shared_scores", entry["scores"])
             for entry in self.log.get(subentry_id, [])
             if entry.get("scores") and entry.get("date")
         }
@@ -1025,6 +1242,13 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
                 "daily_mae": round(sum(daily) / len(daily), 5) if daily else None,
                 "n": len(daily),
             }
+            for key, name in (
+                ("quarterly_scores", "quarterly_mae"),
+                ("two_hour_window_regret", "two_hour_window_regret_per_kwh"),
+            ):
+                values = [e[key][src] for e in recent if src in (e.get(key) or {})]
+                if values:
+                    out[src][name] = round(sum(values) / len(values), 5)
         return out
 
     def _last_completed(self, subentry_id: str) -> dict | None:
@@ -1051,14 +1275,6 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             series = self.wattcast.get(subentry_id) if cfg.use_wattcast else None
             fetched_at = self.fetched_at.get(subentry_id) if cfg.use_wattcast else None
             age_h = (now - fetched_at).total_seconds() / 3600 if fetched_at else None
-            # Stale if we haven't fetched for a while, or the server keeps
-            # serving an old issue (an hourly product > 3 h old is suspect).
-            issue_age_h = (
-                (now - series.made_at).total_seconds() / 3600 if series and series.made_at else None
-            )
-            stale = (age_h is not None and age_h > WATTCAST_STALE_AFTER_H) or (
-                issue_age_h is not None and issue_age_h > WATTCAST_STALE_AFTER_H + 1
-            )
             mapping = self.mapping.get(subentry_id)
             scored = [
                 e["scores"][e["src"]]
@@ -1085,7 +1301,8 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
                 coefficients=describe(model),
                 source=self.primary.get(subentry_id),
                 known_until=_iso(self.known_until.get(subentry_id)),
-                stale=stale,
+                stale=self._published_stale.get(subentry_id, False),
+                wattcast_stale=cfg.use_wattcast and self._wattcast_stale(subentry_id, now),
                 wattcast_made_at=_iso(series.made_at) if series else None,
                 cache_age_h=round(age_h, 2) if age_h is not None else None,
                 fetch_error=fetch.last_error,

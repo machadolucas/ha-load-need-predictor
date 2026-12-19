@@ -59,17 +59,23 @@ def _finite_float(value: Any) -> float | None:
     return number if isfinite(number) else None
 
 
-def _parse_canonical_forecast_gw(forecast: list) -> list[tuple[datetime, float]]:
-    """Parse ``wind_forecast_fi``'s canonical ``forecast`` attribute to (UTC, GW)."""
-    out: list[tuple[datetime, float]] = []
+def _parse_canonical_forecast_gw(forecast: list) -> list[tuple[datetime, datetime, float]]:
+    """Parse canonical wind intervals as UTC and GW."""
+    out: list[tuple[datetime, datetime, float]] = []
     for entry in forecast:
         try:
             when = dt_util.parse_datetime(entry["start"])
+            raw_end = entry.get("end")
+            end = dt_util.parse_datetime(raw_end) if raw_end is not None else None
             value = _finite_float(entry["value"])
-        except (TypeError, ValueError, KeyError):
+        except (AttributeError, TypeError, ValueError, KeyError):
             continue
-        if when is not None and value is not None:
-            out.append((dt_util.as_utc(when), value / _MW_PER_GW))
+        if when is None or value is None or (raw_end is not None and end is None):
+            continue
+        start = dt_util.as_utc(when)
+        end = dt_util.as_utc(end) if end is not None else start + timedelta(hours=1)
+        if end > start:
+            out.append((start, end, value / _MW_PER_GW))
     return out
 
 
@@ -93,19 +99,27 @@ def _parse_legacy_series_gw(attributes: Mapping) -> list[tuple[datetime, float]]
     return out
 
 
-async def async_wind_series_gw(hass: HomeAssistant, entity_id: str) -> list[tuple[datetime, float]]:
-    """Future hourly wind production (UTC datetime, GW) from the wind entity.
-
-    Prefers the canonical ``wind_forecast_fi`` ``forecast`` attribute (MW,
-    normalised to GW); falls back to the legacy REST sensor's GW ``series``.
-    """
+async def async_wind_intervals_gw(
+    hass: HomeAssistant, entity_id: str
+) -> list[tuple[datetime, datetime, float]]:
+    """Canonical wind intervals, or one-hour intervals from the legacy series."""
     state = hass.states.get(entity_id)
-    if state is None:
+    if state is None or state.state in ("unknown", "unavailable"):
+        return []
+    if str(state.attributes.get("stale", False)).strip().casefold() == "true":
         return []
     forecast = state.attributes.get("forecast")
     if isinstance(forecast, list) and (parsed := _parse_canonical_forecast_gw(forecast)):
         return parsed
-    return _parse_legacy_series_gw(state.attributes)
+    return [
+        (when, when + timedelta(hours=1), value)
+        for when, value in _parse_legacy_series_gw(state.attributes)
+    ]
+
+
+async def async_wind_series_gw(hass: HomeAssistant, entity_id: str) -> list[tuple[datetime, float]]:
+    """Future wind production as the existing (UTC start, GW) pairs."""
+    return [(start, value) for start, _, value in await async_wind_intervals_gw(hass, entity_id)]
 
 
 def daily_wind_means_gw(series: list[tuple[datetime, float]]) -> dict[date, float]:
@@ -114,6 +128,31 @@ def daily_wind_means_gw(series: list[tuple[datetime, float]]) -> dict[date, floa
     for when, value in series:
         buckets.setdefault(dt_util.as_local(when).date(), []).append(value)
     return {day: sum(vals) / len(vals) for day, vals in buckets.items()}
+
+
+def daily_wind_coverage_gw(
+    series: list[tuple[datetime, datetime, float]],
+) -> dict[date, tuple[float, float, float]]:
+    """Per date: GW-hours over covered intervals, covered hours, delivery hours."""
+    unique = {dt_util.as_utc(start): (dt_util.as_utc(end), value) for start, end, value in series}
+    starts = sorted(unique)
+    by_day: dict[date, tuple[float, float, float]] = {}
+    hour = timedelta(hours=1)
+    for i, start in enumerate(starts):
+        end, value = unique[start]
+        if i + 1 < len(starts):
+            end = min(end, starts[i + 1])
+        while start < end:
+            local = dt_util.as_local(start)
+            midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+            next_day = dt_util.as_utc(midnight + timedelta(days=1))
+            right = min(end, next_day)
+            span = (right - start) / hour
+            length = (next_day - dt_util.as_utc(midnight)) / hour
+            energy, covered, _ = by_day.get(local.date(), (0.0, 0.0, length))
+            by_day[local.date()] = (energy + span * value, covered + span, length)
+            start = right
+    return by_day
 
 
 async def async_daily_temp_forecast(hass: HomeAssistant, weather_entity: str) -> dict[date, float]:
@@ -184,7 +223,9 @@ async def _statistics(
     """
     try:
         from homeassistant.components.recorder import get_instance
-        from homeassistant.components.recorder.statistics import statistics_during_period
+        from homeassistant.components.recorder.statistics import (
+            statistics_during_period,
+        )
     except ImportError:
         return {}
     try:
@@ -209,7 +250,10 @@ async def _statistics(
 
 
 async def _daily_means(
-    hass: HomeAssistant, entity_ids: list[str], start: datetime, end: datetime | None = None
+    hass: HomeAssistant,
+    entity_ids: list[str],
+    start: datetime,
+    end: datetime | None = None,
 ) -> dict[str, dict[int, float]]:
     """Daily-mean statistics → ``{entity: {bucket start epoch seconds: mean}}``."""
     stats = await _statistics(hass, set(entity_ids), start, end, "day")

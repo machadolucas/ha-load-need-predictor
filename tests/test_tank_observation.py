@@ -1090,3 +1090,22 @@ def test_legacy_in_progress_cycle_is_not_given_partial_features():
         previous_standby_w_per_k=0,
     )
     assert "features" not in state["cycles"][0]
+
+
+def test_standby_cap_excludes_cycle_from_linear_appliance_refit():
+    state = tick(None, 0, anchored=True)
+    state = tick(state, 1, standby_capped=True)
+    state = tick(
+        state,
+        2,
+        anchored=True,
+        kwh_per_hot_liter=0.073,
+        previous_cycle_hot_liters_by_bucket=(0.0, 0.0, 0.0, 0.0),
+        previous_cycle_cold_kh=0.5,
+        previous_hot_fraction_profile=(0.25,) * 4,
+        previous_standby_w=240.0,
+        previous_standby_w_per_k=14.0,
+    )
+    [row] = state["cycles"]
+    assert row["features"]["standby_capped"]
+    assert not observation._has_refit_features(row)

@@ -157,6 +157,18 @@ def tank_to_dict(state: TankState) -> dict:
         "cycle_cutoff_mark_kwh": state.cycle_cutoff_mark_kwh,
         "water_missing_since_iso": state.water_missing_since_iso,
         "deferred_water_fallback_kwh": state.deferred_water_fallback_kwh,
+        "energy_baseline_iso": state.energy_baseline_iso,
+        "energy_suspect_kwh": state.energy_suspect_kwh,
+        "energy_suspect_iso": state.energy_suspect_iso,
+        "energy_heating_min": state.energy_heating_min,
+        "water_suspect_l": state.water_suspect_l,
+        "water_suspect_iso": state.water_suspect_iso,
+        "heated_since_anchor": state.heated_since_anchor,
+        "fallback_free_deficit_kwh": state.fallback_free_deficit_kwh,
+        "fallback_free_cycle_kwh": state.fallback_free_cycle_kwh,
+        "cycle_standby_kwh": state.cycle_standby_kwh,
+        "cycle_standby_capped": state.cycle_standby_capped,
+        "cycle_max_cold_k": state.cycle_max_cold_k,
         "version": state.version,
     }
 
@@ -241,5 +253,21 @@ def tank_from_dict(data: dict | None) -> TankState | None:
         deferred_water_fallback_kwh=_opt_float(
             "deferred_water_fallback_kwh", defaults.deferred_water_fallback_kwh
         ),
+        energy_baseline_iso=str(data.get("energy_baseline_iso", defaults.energy_baseline_iso)),
+        energy_suspect_kwh=_opt_float("energy_suspect_kwh", defaults.energy_suspect_kwh),
+        energy_suspect_iso=str(data.get("energy_suspect_iso", defaults.energy_suspect_iso)),
+        energy_heating_min=float(data.get("energy_heating_min", defaults.energy_heating_min)),
+        water_suspect_l=_opt_float("water_suspect_l", defaults.water_suspect_l),
+        water_suspect_iso=str(data.get("water_suspect_iso", defaults.water_suspect_iso)),
+        heated_since_anchor=bool(data.get("heated_since_anchor", defaults.heated_since_anchor)),
+        fallback_free_deficit_kwh=_opt_float(
+            "fallback_free_deficit_kwh", defaults.fallback_free_deficit_kwh
+        ),
+        fallback_free_cycle_kwh=_opt_float(
+            "fallback_free_cycle_kwh", defaults.fallback_free_cycle_kwh
+        ),
+        cycle_standby_kwh=_opt_float("cycle_standby_kwh", defaults.cycle_standby_kwh),
+        cycle_standby_capped=bool(data.get("cycle_standby_capped", defaults.cycle_standby_capped)),
+        cycle_max_cold_k=float(data.get("cycle_max_cold_k", defaults.cycle_max_cold_k)),
         version=str(data.get("version", defaults.version)),
     )

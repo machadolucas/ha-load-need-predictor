@@ -516,11 +516,21 @@ def fit_retail_mapping(pairs: Sequence[tuple[datetime, float, float]], vat: floa
         base, offsets = _fit_offsets(residual(slopes), hours, buckets)
 
     mapping = RetailMapping(
-        slope_pos=slopes[0], slope_neg=slopes[1], offsets=offsets, base=base, n=n, mae=None
+        slope_pos=slopes[0],
+        slope_neg=slopes[1],
+        offsets=offsets,
+        base=base,
+        n=n,
+        mae=None,
     )
     mae = sum(abs(mapping.apply(s, dt) - b) for dt, s, b in clean) / n
     return RetailMapping(
-        slope_pos=slopes[0], slope_neg=slopes[1], offsets=offsets, base=base, n=n, mae=mae
+        slope_pos=slopes[0],
+        slope_neg=slopes[1],
+        offsets=offsets,
+        base=base,
+        n=n,
+        mae=mae,
     )
 
 
@@ -646,17 +656,21 @@ class PriceHorizon:
 
     quarters: list[_Quarter]
 
-    def publish(self, variant: str, *, prefer_local: bool = False) -> list[dict]:
+    def publish(
+        self, variant: str, *, prefer_local: bool = False, allow_wattcast: bool = True
+    ) -> list[dict]:
         """Serialize only the winning quote for each quarter."""
         out = []
         wc = "wattcast_raw" if variant == "wattcast_raw" else "wattcast"
         for q in self.quarters:
             if "wattcast_known" in q.prices:
                 source = key = "wattcast_known"
-            elif wc in q.prices and not (prefer_local and "local" in q.prices):
+            elif allow_wattcast and wc in q.prices and not (prefer_local and "local" in q.prices):
                 key, source = wc, "wattcast"
-            else:
+            elif "local" in q.prices:
                 source = key = "local"
+            else:
+                continue
             buy = q.prices[key]
             slot = {
                 "start": q.start.isoformat(),
@@ -670,20 +684,25 @@ class PriceHorizon:
             out.append(slot)
         return out
 
-    def vectors(self, tz: tzinfo) -> dict[str, dict[str, list[float | None]]]:
-        # A settled quarter contains only wattcast_known. It can therefore
-        # never leak into a later local-model snapshot when retail prices lag.
+    def vectors(
+        self, tz: tzinfo, *, allow_wattcast: bool = True, quarters: bool = False
+    ) -> dict[str, dict[str, list[float | None]]]:
+        # A settled quarter contains only wattcast_known and never enters a snapshot.
+        step = SLOT if quarters else timedelta(hours=1)
         return {
             src: vec
             for src in SOURCES
-            if (
-                vec := hourly_vectors(
+            if (allow_wattcast or src == "local")
+            and (
+                vec := _delivery_vectors(
                     (
                         {"start": q.start, "buy": q.prices[src]}
                         for q in self.quarters
                         if src in q.prices
                     ),
                     tz,
+                    step=step,
+                    min_samples=1 if quarters else 4,
                 )
             )
         }
@@ -766,6 +785,89 @@ def hourly_vectors(slots: Iterable[dict], tz: tzinfo) -> dict[str, list[float | 
         key: [s / c if c else None for s, c in zip(sums[key], counts[key], strict=True)]
         for key in sorted(sums)
     }
+
+
+def delivery_hour_vectors(slots: Iterable[dict], tz: tzinfo) -> dict[str, list[float | None]]:
+    """Date → hourly means in UTC delivery order, including both DST folds."""
+    return _delivery_vectors(slots, tz, step=timedelta(hours=1), min_samples=1)
+
+
+def delivery_quarter_vectors(slots: Iterable[dict], tz: tzinfo) -> dict[str, list[float | None]]:
+    """Date → observed quarter prices in UTC delivery order."""
+    return _delivery_vectors(slots, tz, step=SLOT, min_samples=1)
+
+
+def _delivery_vectors(
+    slots: Iterable[dict], tz: tzinfo, *, step: timedelta, min_samples: int
+) -> dict[str, list[float | None]]:
+    by_day: dict[str, list[list[float]]] = {}
+    day_starts: dict[date, datetime] = {}
+    for slot in slots:
+        value = _num(slot.get("buy"))
+        when = slot.get("start")
+        if value is None or not isinstance(when, datetime):
+            continue
+        local = _aware(when, tz).astimezone(tz)
+        day = local.date()
+        key = day.isoformat()
+        start = day_starts.get(day)
+        if start is None:
+            midnight = datetime.combine(day, datetime.min.time(), tzinfo=tz)
+            start = day_starts[day] = midnight.astimezone(UTC)
+            end = (midnight + timedelta(days=1)).astimezone(UTC)
+            by_day[key] = [[] for _ in range((end - start) // step)]
+        index = (_aware(when, tz).astimezone(UTC) - start) // step
+        if 0 <= index < len(by_day[key]):
+            by_day[key][index].append(value)
+    return {
+        key: [sum(quotes) / len(quotes) if len(quotes) >= min_samples else None for quotes in hours]
+        for key, hours in by_day.items()
+    }
+
+
+def shared_hour_scores(
+    vectors: Mapping[str, Sequence[float | None]],
+    actual: Sequence[float | None],
+    *,
+    min_hours: int,
+) -> dict[str, float]:
+    """Score only hours observed and forecast by every qualifying contender."""
+    common = {index for index, value in enumerate(actual) if value is not None}
+    candidates = []
+    for source in SOURCES:
+        available = {
+            index for index, value in enumerate(vectors.get(source, ())) if value is not None
+        }
+        overlap = common & available
+        if len(overlap) >= min_hours:
+            common = overlap
+            candidates.append(source)
+    if len(candidates) < 2:
+        return {}
+    return {
+        source: round(
+            sum(abs(vectors[source][i] - actual[i]) for i in sorted(common)) / len(common),
+            5,
+        )
+        for source in candidates
+    }
+
+
+def cheapest_window_regret(
+    forecast: Sequence[float | None], actual: Sequence[float | None], *, window_slots: int
+) -> float | None:
+    """Extra €/kWh paid in the selected contiguous window versus hindsight."""
+    candidates = []
+    for start in range(min(len(forecast), len(actual)) - window_slots + 1):
+        predicted = forecast[start : start + window_slots]
+        observed = actual[start : start + window_slots]
+        if all(value is not None for value in (*predicted, *observed)):
+            candidates.append((sum(predicted), sum(observed)))
+    if not candidates or window_slots <= 0:
+        return None
+    selected_actual = min(candidates, key=lambda pair: pair[0])[1]
+    cheapest_actual = min(observed for _, observed in candidates)
+    return (selected_actual - cheapest_actual) / window_slots
 
 
 def hourly_mae(pred: Sequence[float | None], actual: Sequence[float | None]) -> float | None:

@@ -83,7 +83,7 @@ def test_the_week_anchors_often_enough_to_learn(week):
     teach the hot-fraction profile / standby — so both counts are asserted.
     """
     assert week["long_cycle_anchors"] >= 5
-    assert week["anchors"] >= 10
+    assert week["anchors"] >= 9
 
 
 def test_anchors_read_exactly_full(week):
@@ -227,9 +227,9 @@ def test_no_trip_stretch_anchors_still_close_cleanly(notrip):
 
 
 def test_no_trip_stretch_only_jumps_at_the_meter_catch_ups(notrip):
-    """The only other steps are the two OCR catch-ups on 25 Oct (250 L, 100 L).
-
-    Those litres were really drawn while the OCR was failing; they arrive in one
-    reading and step every model version down — not a cut-off artefact.
-    """
-    assert [at[:10] for at, _ in notrip["jumps"]] == ["2026-10-25", "2026-10-25"]
+    """The other steps track the 60 L, 250 L and 100 L OCR catch-ups."""
+    assert [at[:16] for at, _ in notrip["jumps"]] == [
+        "2026-10-24T21:53",
+        "2026-10-25T03:24",
+        "2026-10-25T09:54",
+    ]

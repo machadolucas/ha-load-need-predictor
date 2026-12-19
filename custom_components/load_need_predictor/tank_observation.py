@@ -106,6 +106,7 @@ class ObservationInputs:
     previous_standby_w_per_k: float | None = None
     previous_cutoff_rebased: bool = False
     tick_cold_kh: float = 0.0
+    standby_capped: bool = False
 
 
 def _time(value: str) -> datetime:
@@ -591,6 +592,9 @@ def advance_observation(saved: dict[str, Any] | None, inputs: ObservationInputs)
             features["cutoff_rebased"] = (
                 features["cutoff_rebased"] or inputs.previous_cutoff_rebased
             )
+            features["standby_capped"] = (
+                features.get("standby_capped", False) or inputs.standby_capped
+            )
         cycle["clean"] = cycle["clean"] and clean_tick
         if saturated:
             _invalidate(cycle, "baseline_saturated")
@@ -750,7 +754,7 @@ def advance_observation(saved: dict[str, Any] | None, inputs: ObservationInputs)
             "quality_reasons": ["anchor_mid_event"] if anchor_mid_event else [],
             "exploratory_cold_upper_liters": 0.0,
             "exploratory_max_draw_reduction_kwh": 0.0,
-            "features": {"appliances": {}, "cutoff_rebased": False},
+            "features": {"appliances": {}, "cutoff_rebased": False, "standby_capped": False},
         }
 
     result.update(
@@ -1049,7 +1053,11 @@ def _param_dict(values: list[float]) -> dict[str, Any]:
 def _has_refit_features(row: dict[str, Any]) -> bool:
     """Old and partial payloads must not silently turn into zero-valued evidence."""
     features = row.get("features")
-    if not isinstance(features, dict) or features.get("cutoff_rebased") is not False:
+    if (
+        not isinstance(features, dict)
+        or features.get("cutoff_rebased") is not False
+        or features.get("standby_capped") is True
+    ):
         return False
     params = features.get("params", {})
     if not isinstance(params, dict) or not isinstance(features.get("appliances"), dict):

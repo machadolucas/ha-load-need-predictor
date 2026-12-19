@@ -637,3 +637,32 @@ def test_select_primary_min_days():
 
 def test_no_homeassistant_import():
     assert "homeassistant" not in _PATH.read_text()
+
+
+def test_delivery_hour_vectors_distinguish_repeated_dst_hour():
+    first = _utc(2026, 10, 25, 0)
+    second = first + timedelta(hours=1)
+    day = sf.delivery_hour_vectors(
+        [{"start": first, "buy": 0.30}, {"start": second, "buy": 0.10}], HEL
+    )["2026-10-25"]
+    assert len(day) == 25
+    assert day[3:5] == [0.30, 0.10]
+
+
+def test_shared_hour_scores_compare_identical_delivery_hours():
+    actual = [0.6] * 4 + [0.1] * 20
+    candidates = {
+        "wattcast": [None] * 4 + [0.13] * 20,
+        "local": [0.1] * 4 + [0.12] * 20,
+    }
+    assert sf.shared_hour_scores(candidates, actual, min_hours=20) == {
+        "wattcast": 0.03,
+        "local": 0.02,
+    }
+
+
+def test_cheapest_window_regret_measures_the_actual_selected_window():
+    actual = [0.20] * 8 + [0.10] * 8
+    forecast = [0.05] * 8 + [0.20] * 8
+    assert sf.cheapest_window_regret(forecast, actual, window_slots=8) == pytest.approx(0.10)
+    assert sf.cheapest_window_regret(forecast, [None] * 16, window_slots=8) is None

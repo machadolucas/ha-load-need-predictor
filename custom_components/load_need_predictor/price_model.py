@@ -106,18 +106,30 @@ class FittedModel:
 
     @classmethod
     def from_dict(cls, data: dict | None) -> FittedModel | None:
-        if not data or "betas" not in data:
+        if not isinstance(data, dict):
             return None
         try:
-            return cls(
+            model = cls(
                 means=tuple(float(x) for x in data["means"]),
                 stds=tuple(float(x) for x in data["stds"]),
                 betas=tuple(float(x) for x in data["betas"]),
                 intercept=float(data["intercept"]),
                 n=int(data["n"]),
             )
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             return None
+        if (
+            len(model.means) != FEATURE_COUNT
+            or len(model.stds) != FEATURE_COUNT
+            or len(model.betas) != FEATURE_COUNT
+            or not all(
+                math.isfinite(x) for x in (*model.means, *model.stds, *model.betas, model.intercept)
+            )
+            or any(std <= 0.0 for std in model.stds)
+            or model.n <= 0
+        ):
+            return None
+        return model
 
 
 def _solve(matrix: list[list[float]], rhs: list[float]) -> list[float] | None:
@@ -177,7 +189,11 @@ def fit(rows: Sequence[tuple[float, float, float]], l2: float = DEFAULT_L2) -> F
         return None
 
     return FittedModel(
-        means=tuple(means), stds=tuple(stds), betas=tuple(betas), intercept=intercept, n=n
+        means=tuple(means),
+        stds=tuple(stds),
+        betas=tuple(betas),
+        intercept=intercept,
+        n=n,
     )
 
 

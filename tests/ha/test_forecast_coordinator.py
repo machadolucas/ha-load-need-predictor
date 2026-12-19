@@ -18,7 +18,10 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.load_need_predictor.const import DOMAIN, SUBENTRY_TYPE_PRICE_FORECAST
+from custom_components.load_need_predictor.const import (
+    DOMAIN,
+    SUBENTRY_TYPE_PRICE_FORECAST,
+)
 from custom_components.load_need_predictor.forecast_source import WattcastFetch
 from custom_components.load_need_predictor.spot_forecast import parse_wattcast
 
@@ -141,7 +144,9 @@ async def test_local_forecast_refreshes_at_midnight_before_next_hour(
 
     weather.assert_awaited_once()
     assert new_day in fc.local_daily[sid]
-    assert dt_util.parse_datetime(fc.data[sid].slots[0]["start"]).date() == new_day
+    offered_days = {dt_util.parse_datetime(slot["start"]).date() for slot in fc.data[sid].slots}
+    assert new_day in offered_days
+    assert midnight.date() in offered_days  # briefly reuse dates absent from this partial response
 
 
 async def test_local_forecast_survives_brief_weather_outage_then_expires(
@@ -222,7 +227,11 @@ async def test_unchanged_response_checks_existing_failure_for_repair(
 
 async def test_flush_drains_build_and_rejects_late_work(hass: HomeAssistant) -> None:
     _, fc = await _setup(hass)
-    refit_started, release_refit, flush_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    refit_started, release_refit, flush_started = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
 
     async def refit(*args):
         refit_started.set()

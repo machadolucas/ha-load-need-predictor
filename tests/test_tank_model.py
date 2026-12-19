@@ -1018,9 +1018,14 @@ def test_latch_releases_on_contactor_off_then_a_new_anchor_fires():
     )
     assert released.latched is False
     assert released.anchored is False
-    # …so the *next* commanded-on-but-idle really is a new trip.
-    again = tank.apply_tick(
+    # A new observed heating run can open a fresh anchor after the latch drops.
+    heating = tank.apply_tick(
         released.state,
+        PARAMS,
+        _inputs(now_iso=_iso(195), contactor_on=True, heating_on=True),
+    )
+    again = tank.apply_tick(
+        heating.state,
         PARAMS,
         _inputs(
             now_iso=_iso(200),
@@ -1441,7 +1446,7 @@ def test_pending_fallback_floors_metered_draw_at_zero():
     assert b.state.pending_fallback_kwh == 0.0
 
 
-def test_misread_return_resets_pending_without_applying():
+def test_confirmed_water_counter_reset_drops_pending_without_refunding_it():
     st = _state(
         deficit_kwh=5.0,
         energy_baseline_kwh=0.0,
@@ -1451,8 +1456,8 @@ def test_misread_return_resets_pending_without_applying():
         standby_w=0.0,
         pending_fallback_kwh=0.5,
     )
-    # Reading dropped below the baseline → misread → fallback this tick, pending
-    # dropped (not applied to reduce anything).
+    # A rollback first enters quarantine so a transient OCR failure can recover.
+    # A second consistent reading confirms the reset, with no possible refund.
     res = tank.apply_tick(
         st,
         PARAMS,
@@ -1466,8 +1471,21 @@ def test_misread_return_resets_pending_without_applying():
     fb = tank.fallback_draw_kwh(3.0, 2.2, 0.4, 1, 0.0, 1000.0 / 60.0)
     assert res.draw_source == "fallback"
     assert res.draw_kwh == pytest.approx(fb)  # full fallback, not netted
-    assert res.state.pending_fallback_kwh == 0.0
-    assert res.state.water_baseline_l == 990.0  # re-baselined
+    assert res.state.pending_fallback_kwh == pytest.approx(0.5 + fb)
+    assert res.state.water_baseline_l == 1000.0
+    confirmed = tank.apply_tick(
+        res.state,
+        PARAMS,
+        _inputs(
+            now_iso="2026-07-16T00:17:40+03:00",
+            energy_counter_kwh=0.0,
+            water_counter_l=991.0,
+        ),
+    )
+    assert confirmed.draw_source == "fallback"
+    assert confirmed.state.pending_fallback_kwh == 0.0
+    assert confirmed.state.water_baseline_l == 991.0
+    assert confirmed.state.deficit_kwh >= res.state.deficit_kwh
     assert res.state.cycle_clean is False
 
 
@@ -2248,8 +2266,18 @@ def test_energy_outage_across_two_anchors_keeps_cycles_dirty():
         PARAMS,
         _inputs(now_iso=_iso(60), elapsed_s=3600.0, water_counter_l=1000.0, contactor_on=False),
     )
-    second = tank.apply_tick(
+    heating = tank.apply_tick(
         off.state,
+        PARAMS,
+        _inputs(
+            now_iso=_iso(290),
+            water_counter_l=1000.0,
+            contactor_on=True,
+            heating_on=True,
+        ),
+    )
+    second = tank.apply_tick(
+        heating.state,
         PARAMS,
         _anchor_inputs(now_iso=_iso(300), energy_counter_kwh=None, water_counter_l=1000.0),
     )
@@ -2275,8 +2303,19 @@ def test_energy_outage_across_two_anchors_keeps_cycles_dirty():
             contactor_on=False,
         ),
     )
-    third = tank.apply_tick(
+    heating2 = tank.apply_tick(
         off2.state,
+        PARAMS,
+        _inputs(
+            now_iso=_iso(586),
+            water_counter_l=1000.0,
+            energy_counter_kwh=250.0,
+            contactor_on=True,
+            heating_on=True,
+        ),
+    )
+    third = tank.apply_tick(
+        heating2.state,
         PARAMS,
         _anchor_inputs(now_iso=_iso(600), energy_counter_kwh=251.0, water_counter_l=1000.0),
     )
@@ -2543,3 +2582,206 @@ def test_showers_left():
 def test_no_homeassistant_import():
     src = _PATH.read_text()
     assert "homeassistant" not in src
+
+
+def test_reenergizing_an_idle_element_does_not_create_another_anchor():
+    state = _state(
+        deficit_kwh=1.0,
+        calibrated=True,
+        anchor_latched=True,
+        last_anchor_iso=_iso(-60),
+        last_tick_iso=_iso(),
+        energy_baseline_kwh=100.0,
+        water_baseline_l=1000.0,
+    )
+    common = dict(
+        energy_counter_kwh=100.0,
+        water_counter_l=1000.0,
+        heating_on=False,
+        heating_off_for_s=120.0,
+        contactor_on_for_s=120.0,
+    )
+    off = tank.apply_tick(state, PARAMS, _inputs(now_iso=_iso(1), contactor_on=False, **common))
+    idle = tank.apply_tick(off.state, PARAMS, _inputs(now_iso=_iso(2), contactor_on=True, **common))
+    assert not idle.anchored
+    assert idle.state.deficit_kwh > 1.0
+    common.update(contactor_on=True, heating_on=True)
+    heated = tank.apply_tick(idle.state, PARAMS, _inputs(now_iso=_iso(3), **common))
+    assert heated.state.heated_since_anchor
+    common.update(heating_on=False, energy_counter_kwh=100.05)
+    trip = tank.apply_tick(heated.state, PARAMS, _inputs(now_iso=_iso(5), **common))
+    assert trip.anchored
+    assert not trip.state.heated_since_anchor
+
+
+def test_energy_counter_spike_keeps_last_trusted_baseline():
+    state = _state(energy_baseline_kwh=100.0, last_tick_iso=_iso(), water_baseline_l=1000.0)
+    common = dict(water_counter_l=1000.0, rated_power_kw=3.0)
+    bad = tank.apply_tick(
+        state, PARAMS, _inputs(now_iso=_iso(1), energy_counter_kwh=1000.0, **common)
+    )
+    assert bad.energy_in_kwh == 0.0
+    assert not bad.energy_reading_valid
+    assert not bad.state.cycle_clean
+    recovered = tank.apply_tick(
+        bad.state, PARAMS, _inputs(now_iso=_iso(2), energy_counter_kwh=100.05, **common)
+    )
+    assert recovered.energy_in_kwh == pytest.approx(0.05)
+    assert recovered.energy_reading_valid
+
+
+def test_energy_counter_reset_cannot_teach_anchor():
+    state = _state(
+        deficit_kwh=4.0,
+        cycle_start_iso=_iso(-1200),
+        last_anchor_iso=_iso(-1200),
+        calibrated=True,
+        energy_baseline_kwh=100.0,
+        last_tick_iso=_iso(),
+        water_baseline_l=1000.0,
+    )
+    common = dict(water_counter_l=1000.0, rated_power_kw=3.0, energy_counter_kwh=0.0)
+    reset = tank.apply_tick(
+        state, PARAMS, _inputs(now_iso=_iso(1), heating_on=True, contactor_on=True, **common)
+    )
+    assert not reset.state.cycle_clean
+    trip = tank.apply_tick(
+        reset.state,
+        PARAMS,
+        _inputs(
+            now_iso=_iso(3),
+            heating_on=False,
+            contactor_on=True,
+            contactor_on_for_s=120,
+            heating_off_for_s=120,
+            **common,
+        ),
+    )
+    assert trip.anchored
+    assert trip.state.standby_w == state.standby_w
+
+
+def test_ocr_spike_does_not_erase_the_next_trusted_draw():
+    state = _state(water_baseline_l=1000.0, water_baseline_iso=_iso(), last_tick_iso=_iso())
+    bad = tank.apply_tick(state, PARAMS, _inputs(now_iso=_iso(1), water_counter_l=9000.0))
+    assert bad.state.water_baseline_l == 1000.0
+    repeated = tank.apply_tick(bad.state, PARAMS, _inputs(now_iso=_iso(2), water_counter_l=9000.0))
+    assert repeated.state.water_baseline_l == 1000.0
+    valid = tank.apply_tick(
+        repeated.state, PARAMS, _inputs(now_iso=_iso(3), water_counter_l=1020.0)
+    )
+    assert valid.draw_source == "meter"
+    assert valid.state.cycle_liters == pytest.approx(20.0)
+
+
+def test_dry_water_recovery_does_not_refund_fallback_lost_to_full_deficit_clamp():
+    state = _state(
+        deficit_kwh=CAP,
+        cycle_unclamped_kwh=CAP,
+        standby_w=0.0,
+        water_baseline_l=1000.0,
+        water_baseline_iso=_iso(),
+        water_missing_since_iso=_iso(),
+        last_tick_iso=_iso(15),
+    )
+    missing = tank.apply_tick(state, PARAMS, _inputs(now_iso=_iso(16), water_counter_l=None))
+    assert missing.state.pending_fallback_kwh > 0
+    final = tank.apply_tick(
+        missing.state, PARAMS, _inputs(now_iso=_iso(17), water_counter_l=1000.0)
+    )
+    assert final.state.deficit_kwh == CAP
+    assert final.state.cycle_unclamped_kwh == CAP
+    assert final.state.pending_fallback_kwh == 0
+
+
+def test_capped_standby_does_not_create_imaginary_cutoff_recovery():
+    state = _state(
+        calibrated=True,
+        standby_w=240.0,
+        standby_w_per_k=14.0,
+        cycle_cold_kh=200.0,
+        cycle_gross_kwh=3.2,
+        cycle_standby_capped=True,
+        cycle_standby_kwh=3.2,
+    )
+    learned, extra = tank.learn_from_cutoff(state, PARAMS, 8.0, -3.0)
+    assert extra == 0.0
+    assert learned.standby_w == state.standby_w
+    assert learned.standby_w_per_k == state.standby_w_per_k
+    assert tank._standby_over_cycle_kwh(state, 8.0) == 3.2
+
+
+def test_energy_counter_accepts_coarse_batch_supported_by_observed_heating():
+    state = _state(energy_baseline_kwh=100.0, last_tick_iso=_iso(), water_baseline_l=1000.0)
+    common = dict(
+        water_counter_l=1000.0,
+        rated_power_kw=3.0,
+        contactor_on=True,
+        heating_on=True,
+    )
+    for minute in range(1, 30):
+        state = tank.apply_tick(
+            state,
+            PARAMS,
+            _inputs(
+                now_iso=_iso(minute),
+                energy_counter_kwh=100.0,
+                **common,
+            ),
+        ).state
+    batch = tank.apply_tick(
+        state,
+        PARAMS,
+        _inputs(
+            now_iso=_iso(30),
+            energy_counter_kwh=101.5,
+            **common,
+        ),
+    )
+    assert batch.energy_reading_valid
+    assert batch.energy_in_kwh == 1.5
+
+
+def test_dry_water_recovery_refunds_provisional_draw_after_intervening_heat():
+    state = _state(
+        deficit_kwh=4.0,
+        cycle_unclamped_kwh=4.0,
+        standby_w=0.0,
+        water_baseline_l=1000.0,
+        energy_baseline_kwh=100.0,
+        water_baseline_iso=_iso(),
+        water_missing_since_iso=_iso(),
+        last_tick_iso=_iso(16),
+        deferred_water_fallback_kwh=0.0,
+    )
+    wait = tank.apply_tick(
+        state,
+        PARAMS,
+        _inputs(
+            now_iso=_iso(17),
+            energy_counter_kwh=100.0,
+            water_counter_l=None,
+        ),
+    )
+    warm = tank.apply_tick(
+        wait.state,
+        PARAMS,
+        _inputs(
+            now_iso=_iso(18),
+            energy_counter_kwh=100.5,
+            water_counter_l=None,
+        ),
+    )
+    assert warm.state.deficit_kwh > 3.5
+    dry = tank.apply_tick(
+        warm.state,
+        PARAMS,
+        _inputs(
+            now_iso=_iso(19),
+            energy_counter_kwh=100.5,
+            water_counter_l=1000.0,
+        ),
+    )
+    assert dry.state.pending_fallback_kwh == 0
+    assert dry.state.deficit_kwh == pytest.approx(3.5)
+    assert dry.state.cycle_unclamped_kwh == pytest.approx(3.5)

@@ -286,3 +286,27 @@ async def test_daily_temp_forecast_converts_fahrenheit(hass: HomeAssistant) -> N
     d2 = dt_util.as_local(dt_util.parse_datetime("2026-06-19T12:00:00+00:00")).date()
     assert out[d1] == 0.0  # mean 32 °F
     assert out[d2] == 100.0
+
+
+def test_wind_partial_day_blends_uncovered_hours(hass: HomeAssistant) -> None:
+    from custom_components.load_need_predictor.forecast_source import (
+        daily_wind_coverage_gw,
+    )
+
+    day = dt_util.start_of_local_day()
+    start = dt_util.as_utc(day)
+    duplicate = [
+        (start, start + timedelta(hours=1), 4.0),
+        (start, start + timedelta(hours=1), 6.0),
+    ]
+    coverage = daily_wind_coverage_gw(duplicate)
+    assert coverage[day.date()] == (6.0, 1, 24)
+
+
+async def test_stale_wind_is_not_used_for_the_local_model(hass: HomeAssistant) -> None:
+    hass.states.async_set(
+        "sensor.wind",
+        "2138",
+        {"stale": True, "forecast": [{"start": "2026-06-18T00:00:00+00:00", "value": 2100}]},
+    )
+    assert await fs.async_wind_series_gw(hass, "sensor.wind") == []

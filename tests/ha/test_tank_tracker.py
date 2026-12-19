@@ -147,13 +147,13 @@ async def test_energy_in_raises_soc(hass: HomeAssistant, freezer) -> None:
     await tracker.async_tick()  # settle baselines (no delta yet)
     soc0 = tracker.data[sid].soc_pct
 
-    hass.states.async_set(_ENERGY, "101.5", _KWH)  # +1.5 kWh delivered
+    hass.states.async_set(_ENERGY, "100.5", _KWH)  # +0.5 kWh delivered
     freezer.tick(timedelta(seconds=60))
     await tracker.async_tick()
     r = tracker.data[sid]
 
     assert r.soc_pct > soc0
-    assert (r.soc_pct - soc0) == pytest.approx(1.5 / _CAPACITY * 100.0, abs=1.0)
+    assert (r.soc_pct - soc0) == pytest.approx(0.5 / _CAPACITY * 100.0, abs=1.0)
     # SoC and its reported deficit/capacity agree.
     assert r.capacity_kwh == pytest.approx(_CAPACITY, abs=0.01)
     assert r.soc_pct == pytest.approx((1.0 - r.deficit_kwh / r.capacity_kwh) * 100.0, abs=0.1)
@@ -609,7 +609,7 @@ async def test_legacy_state_adopts_configured_source_without_loss(
     tracker, coord = entry.runtime_data.tank, entry.runtime_data.load
     sid = _tank_sid(entry)
 
-    hass.states.async_set(_ENERGY, "101.0", _KWH)
+    hass.states.async_set(_ENERGY, "100.5", _KWH)
     coord.tanks[sid] = replace(
         initial_state(_CAPACITY),
         last_tick_iso=dt_util.utcnow().isoformat(),
@@ -619,7 +619,7 @@ async def test_legacy_state_adopts_configured_source_without_loss(
     await tracker.async_tick()
     after = coord.tanks[sid]
     assert after.energy_source == _ENERGY
-    assert before - after.deficit_kwh == pytest.approx(1.0, abs=0.05)  # delta credited
+    assert before - after.deficit_kwh == pytest.approx(0.5, abs=0.05)  # delta credited
 
 
 # 12 ─ a failed boost push keeps the trigger, with bounded retries ─────────────
@@ -723,11 +723,11 @@ async def test_in_flight_boost_is_not_refired_and_commits_onto_latest_state(
         assert push.await_count == 1
         assert coord.tanks[sid].boost_armed is True  # nothing committed yet
 
-        hass.states.async_set(_ENERGY, "101.0", _KWH)  # the tank keeps integrating
+        hass.states.async_set(_ENERGY, "100.5", _KWH)  # the tank keeps integrating
         freezer.tick(timedelta(seconds=90))
         await tracker.async_tick()
         assert push.await_count == 1  # in flight → not re-evaluated
-        assert coord.tanks[sid].energy_baseline_kwh == pytest.approx(101.0)
+        assert coord.tanks[sid].energy_baseline_kwh == pytest.approx(100.5)
 
         gate.set()
         await hass.async_block_till_done()
@@ -735,7 +735,7 @@ async def test_in_flight_boost_is_not_refired_and_commits_onto_latest_state(
     state = coord.tanks[sid]
     assert state.boost_armed is False
     assert state.last_boost_iso == fired_at
-    assert state.energy_baseline_kwh == pytest.approx(101.0)  # tick 2 survived
+    assert state.energy_baseline_kwh == pytest.approx(100.5)  # tick 2 survived
     assert sid not in tracker._boost_in_flight
 
 
@@ -1137,6 +1137,7 @@ async def test_shadow_refit_uses_pre_anchor_features_and_cycle_cutoff_signals(
         coord.tanks[sid],
         calibrated=True,
         anchor_latched=False,
+        heated_since_anchor=True,
         cycle_start_iso=start,
         last_anchor_iso=start,
         last_tick_iso=saved["last_iso"],
