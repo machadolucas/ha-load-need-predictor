@@ -361,3 +361,25 @@ async def test_evaluate_skips_unrealised_future_day(hass: HomeAssistant) -> None
         await fc.async_evaluate()
     mean.assert_not_awaited()  # the day hasn't finished yet
     assert fc.log[sid][0]["actual"] is None
+
+
+async def test_same_day_reload_reuses_fit_manual_refresh_does_not(hass, freezer):
+    entry, fc = await _setup(hass)
+    history = [(float(t), 2.0, 0.10) for t in range(-20, 21, 2)]
+    base = dt_util.start_of_local_day() - timedelta(days=5)
+    hours = [(base + timedelta(hours=h), 0.05 + h % 24 / 1000) for h in range(120)]
+    with (
+        patch(f"{_MOD}.async_fit_rows", return_value=history) as read,
+        patch(f"{_MOD}.async_hourly_price_rows", return_value=hours) as hourly,
+    ):
+        await fc.async_build_forecast()
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        restored = entry.runtime_data.forecast
+        assert restored.work["cache_hits"] == 1
+        assert read.await_count == hourly.await_count == 1
+        await restored.async_build_forecast(fetch=True)
+        assert read.await_count == hourly.await_count == 2
+        freezer.tick(timedelta(days=1))
+        await restored.async_build_forecast()
+        assert read.await_count == 3

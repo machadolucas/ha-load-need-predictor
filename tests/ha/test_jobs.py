@@ -334,3 +334,89 @@ async def test_runtime_counter_instead_of_energy(hass):
     ):
         await load.async_capture_and_log()
     assert load.training[sid][-1]["actual_minutes"] == 120
+
+
+async def test_forward_prediction_immutable_and_matures_next_day(hass, freezer):
+    from homeassistant.util import dt as dt_util
+
+    freezer.move_to("2026-03-28T14:00:00Z")
+    entry, load = await _setup(hass)
+    sid = next(iter(load.load_configs()))
+    async_mock_service(hass, "number", "set_value")
+    await load.async_predict_and_push(scheduled=True)
+    first = dict(load.training[sid][0])
+    hass.states.async_set("person.b", "not_home")
+    await load.async_predict_and_push()
+    assert load.training[sid][0]["predicted_kwh"] == first["predicted_kwh"]
+    assert load.training[sid][0]["replan"]["predicted_kwh"] != first["predicted_kwh"]
+    with patch(_STATS, new=AsyncMock(return_value=6)) as read:
+        await load.async_capture_and_log(scheduled_at=dt_util.now())
+        assert not read.await_count
+        freezer.tick(timedelta(days=1))
+        await load.async_predict_and_push(scheduled=True)
+        freezer.tick(timedelta(hours=2))
+        await load.async_capture_and_log(scheduled_at=dt_util.now())
+        await load.async_capture_and_log(scheduled_at=dt_util.now())
+    assert read.await_count == 1 and load.models[sid].sample_count == 1
+    assert load.training[sid][0]["actual_kwh"] == 6
+    assert load.training[sid][1]["actual_kwh"] is None
+
+
+async def test_forward_tank_balance_and_quality(hass, freezer):
+    from dataclasses import replace
+
+    from custom_components.load_need_predictor.tank_model import initial_state
+
+    freezer.move_to("2026-02-01T14:00:00Z")
+    _, load = await _setup(hass, with_target=False)
+    sid, cfg = next(iter(load.load_configs().items()))
+    cfg = replace(cfg, heating_active_entity="binary_sensor.element")
+    with patch.object(load, "load_configs", return_value={sid: cfg}):
+        for day, (counter, deficit, generation) in enumerate(
+            [(100, 16, "a"), (121, 3, "a"), (121, 11, "a"), (127, 12, "b"), (133, 11, "b")]
+        ):
+            now = dt_util.utcnow().isoformat()
+            load.tanks[sid] = replace(
+                initial_state(22),
+                last_tick_iso=now,
+                last_anchor_iso=now,
+                energy_baseline_kwh=counter,
+                deficit_kwh=deficit,
+                calibrated=True,
+            )
+            load.validation[sid] = {
+                "valid": True,
+                "generation": generation,
+                "latest": {"at": now, "candidate_24h": 8.0},
+            }
+            await load.async_predict_and_push(scheduled=True)
+            freezer.tick(timedelta(hours=2))
+            if day:
+                with patch(_STATS, return_value=[None, 21, 0, 6, 9][day]):
+                    await load.async_capture_and_log()
+            freezer.tick(timedelta(hours=22))
+        rows = load.training[sid]
+        assert rows[0]["demand_kwh"] == 8 and rows[1]["demand_kwh"] == 8
+        assert rows[0]["candidates"]["hourly"] == 8
+        assert rows[2]["excluded"] == rows[3]["excluded"] == "untrusted_balance"
+        assert load.models[sid].sample_count == 2
+
+
+async def test_forward_capture_across_dst(hass, freezer):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("Europe/Helsinki")
+    with patch.object(dt_util, "DEFAULT_TIME_ZONE", zone):
+        for month, day, hours in [(3, 28, 23), (10, 24, 25)]:
+            now = datetime(2026, month, day, 14, tzinfo=zone)
+            freezer.move_to(now)
+            _, load = await _setup(hass, with_target=False)
+            await load.async_predict_and_push(scheduled=True)
+            freezer.move_to(now + timedelta(days=1))
+            await load.async_predict_and_push(scheduled=True)
+            freezer.tick(timedelta(hours=1))
+            with patch(_STATS, return_value=7) as read:
+                await load.async_capture_and_log()
+            start, end = read.call_args.args[-2:]
+            assert end - start == timedelta(hours=hours)

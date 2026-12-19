@@ -125,3 +125,52 @@ def test_hourly_meter_profile_is_used_with_adequate_recent_coverage():
     stale = _forecast(state, local_now=_NOW + timedelta(days=100), charge_pct=90)
     first_stale_hour = next(row for row in stale["losses"] if row["kwh"] > 0)
     assert first_stale_hour["kwh"] == pytest.approx(0.3 * 40 / 60, abs=0.0001)
+
+
+def test_shadow_blends_without_changing_live_forecast():
+    state = reserve.ReserveState()
+    state.observe(_NOW, 60, 0.2)
+    before = _forecast(state)
+    rates, coverage = reserve.calibrated_profile(state, _NOW, 8.4, 0.1)
+    assert sum(rates) == pytest.approx(6)
+    assert rates[15] > rates[16] and 0 < coverage < 1
+    assert _forecast(state) == before
+    new = _forecast(state, shadow_rates=rates)
+    assert new["losses"][-1]["kwh"] == pytest.approx(25.2)
+    assert _forecast(state, shadow_rates=rates, away=True)["losses"][-1]["kwh"] == 7.2
+
+
+def test_forward_shadow_compares_matching_horizons():
+    metrics = importlib.import_module(f"{_PACKAGE}.evaluation")
+    saved = {}
+    for step in range(13):
+        now = _NOW + timedelta(hours=step * 6)
+        forecast = _forecast(local_now=now)
+        metrics.track_losses(saved, now, forecast, forecast, 100 + step * 1.8, 4, 0)
+    assert saved["scores"]["72"][0] == pytest.approx([0.0, 0.0])
+    assert len(saved["scores"]["6"]) == 12
+    assert all(len(q["pending"]) <= 5 for q in saved["origins"])
+
+
+def test_evidence_threshold_and_no_legacy_promotion():
+    ev = importlib.import_module(f"{_PACKAGE}.evaluation")
+    rows = [
+        dict(
+            date=str(i),
+            forward=True,
+            data_quality=True,
+            clean_cycle=True,
+            predicted_kwh=7,
+            demand_kwh=6,
+            candidates={"current": 7, "trial": 6},
+        )
+        for i in range(30)
+    ]
+    assert not ev.backtest(rows[:-1])["trial"]["ready_for_review"]
+    assert ev.backtest(rows)["trial"]["ready_for_review"]
+    assert not ev.backtest(rows, forward_only=False)["trial"]["ready_for_review"]
+    rows[-1]["clean_cycle"] = False
+    assert ev.backtest(rows)["trial"]["candidate"]["n"] == 29
+    assert ev.restore_validation({"origins": [None], "scores": {"6": [[1, 2], ["bad"]]}})[
+        "scores"
+    ] == {"6": [[1, 2]]}

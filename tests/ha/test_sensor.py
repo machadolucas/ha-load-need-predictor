@@ -215,12 +215,13 @@ def test_tank_soc_volatile_attributes_are_unrecorded() -> None:
         "appliance_profiles",
         "shadow_evaluation",
         "reserve_forecast",
+        "reserve_shadow",
         "comfort_risk",
     }
     unrecorded = TankSocSensor._unrecorded_attributes
     assert volatile <= unrecorded
     # The forecast is optional until the linked tank is calibrated.
-    assert unrecorded <= _TANK_ATTRS | {"reserve_forecast"}
+    assert unrecorded <= _TANK_ATTRS | {"reserve_forecast", "reserve_shadow"}
     kept = {
         "capacity_kwh",
         "hot_fraction",

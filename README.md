@@ -74,14 +74,13 @@ predicted_min  = clamp( predicted_kWh / rated_kW × 60 , min , max )
   when the service returns. Older unitless targets still use the service
   acknowledgement. A failed write leaves the previous plan in place without
   adding a new request to the backlog.
-- **Capture + log** runs late each evening: it reads the *actual* energy
-  delivered over the **day ending at the capture time** from the recorder — up
-  to the last 5-minute block already recorded, each capture starting exactly
-  where the previous one ended (DST days included), so no hour is ever
-  dropped or counted twice — completes the training row, updates
-  the calibration gain (only from *clean* days — see below), and recomputes the
-  evaluation metrics. A second capture on the same local date retries a missing
-  reading and skips a completed one.
+- **Capture + log** runs late each evening. It scores the prediction issued
+  at the previous day's scheduled run against delivery up to today's run.
+  A replan updates the target and leaves the original forecast intact. Only
+  complete, consecutive windows train the model, including 23- and 25-hour
+  local days. Missing statistics can be retried for up to a week. The first
+  scheduled run starts a window, so the first new score needs a second run.
+  Existing completed rows and calibration remain available.
 
 ### How the runtime is calculated (worked example)
 
@@ -339,8 +338,10 @@ database; the charge % itself and the learned parameters keep their history.
   backlog bookkeeping — it self-heals on manual boosts, early thermostat trips
   and skipped days alike. Clearing the heating-active detector turns this off
   again (the stored charge is then ignored).
-- At capture time, the charge is snapshotted so the next day's calibration can
-  learn from true demand (energy in minus the change in charge).
+- At each scheduled prediction the tracker snapshots energy and deficit together.
+  A clean interval learns from metered energy plus the change in deficit.
+  This permits a skipped run or a large refill when the balanced demand is
+  within 0.2–18 kWh and the meter agrees with recorder statistics.
 - With a legacy scheduler target, the optional **low-charge boost** refreshes
   the runtime target when charge falls below your configured threshold. It
   re-arms after charge recovers by 15 percentage points, capped at full charge,
@@ -736,3 +737,24 @@ target and its value again before pushing, preserving manual changes. A
 configured cumulative runtime counter takes precedence for delivery statistics.
 Use a duration sensor with recorder change statistics convertible to hours.
 Optional temperatures used only for logging appear in diagnostics.
+
+### Comparing predictions
+
+The tank sensor's unrecorded `reserve_shadow` attribute compares the next 24
+hours with an experimental draw profile. Each hour blends observations with
+the occupancy estimate according to recent meter coverage. The profile shares
+one calibrated daily budget after standing loss. The scheduler continues to
+read the existing version 2 `reserve_forecast` only.
+
+Download integration diagnostics for paired errors at 6, 12, 24, 48 and 72
+hours, daily model comparisons in minutes, retry status and work counters.
+For an offline comparison pipe a private load Store export (or a training row
+array) into `python3 tools/backtest_demand.py`. Add `--historical` to explore
+older rows, which have different capture windows and cannot qualify a model.
+Keep raw exports private.
+
+The daily comparison freezes occupancy, slower gain, hourly and combined
+estimates when available. It reports mean absolute error, signed bias, 90th
+percentile absolute error and the fraction of underestimates. Review requires
+at least 30 qualifying forward pairs, lower mean absolute error and no increase
+in the 90th percentile or underprediction rate. No model switches automatically.

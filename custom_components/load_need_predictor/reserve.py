@@ -115,6 +115,7 @@ def build_reserve_forecast(
     away: bool,
     occupied_at: datetime | None = None,
     sources_available: bool = True,
+    shadow_rates: list[float] | None = None,
 ) -> ReserveForecast:
     """Forecast standing and usage losses from the current tank reading.
 
@@ -143,12 +144,16 @@ def build_reserve_forecast(
 
     # Sparse or stale buckets use a constant occupied demand estimate. Fresh
     # buckets still retain a small draw baseline.
-    draw_by_hour = [
-        max(fallback_draw_kw / 4, sample.kwh / sample.hours)
-        if sample.hours * sample.weight(now) >= 3
-        else fallback_draw_kw
-        for sample in state.profile
-    ]
+    draw_by_hour = (
+        shadow_rates
+        if shadow_rates is not None
+        else [
+            max(fallback_draw_kw / 4, sample.kwh / sample.hours)
+            if sample.hours * sample.weight(now) >= 3
+            else fallback_draw_kw
+            for sample in state.profile
+        ]
+    )
     losses: list[ReservePoint] = [{"by": now.isoformat(), "kwh": 0.0}]
     previous, projected_losses = now, 0.0
     for by in sorted(checkpoints):
@@ -177,3 +182,18 @@ def build_reserve_forecast(
         "occupied_at": occupied_at.isoformat() if occupied_at is not None else None,
         "losses": losses,
     }
+
+
+def calibrated_profile(state, now, daily_kwh, standby_kw):
+    """Shrink sparse hours to the occupied prior, preserving the daily energy budget."""
+    budget = max(0.0, daily_kwh - 24 * standby_kw)
+    rates = []
+    coverage = 0.0
+    for sample in state.profile:
+        effective = sample.hours * sample.weight(now)
+        weight = effective / (effective + 3)
+        coverage += weight
+        mean = sample.kwh / sample.hours if sample.hours else 0
+        rates.append(weight * mean + (1 - weight) * budget / 24)
+    total = sum(rates)
+    return [rate * budget / total if total else 0.0 for rate in rates], round(coverage / 24, 4)

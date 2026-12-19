@@ -33,6 +33,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from math import isfinite
+from time import perf_counter
 
 from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.helpers import issue_registry as ir
@@ -242,6 +243,8 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         self._unsub_tick = None
         # Local fallback model.
         self.models: dict[str, FittedModel | None] = {}
+        self.work = {"fits": 0, "cache_hits": 0, "mapping_fits": 0, "rebuilds": 0}
+        self.fit_cache: dict[str, dict] = {}
         self.fit_mae: dict[str, float | None] = {}
         self.shape: dict[str, dict[str, float]] = {}
         self.local_daily: dict[str, dict[date, float]] = {}
@@ -290,6 +293,10 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             self.shape[subentry_id] = (
                 {k: v for k, v in shape.items() if number(v)} if isinstance(shape, dict) else {}
             )
+            cache = payload.get("fit_cache")
+            if isinstance(cache, dict) and number(cache.get("mae")):
+                self.fit_cache[subentry_id] = cache
+                self.fit_mae[subentry_id] = cache["mae"]
             wind = payload.get("wind_clim")
             self.wind_clim[subentry_id] = wind if number(wind) else None
             pairs = payload.get("pairs")
@@ -376,6 +383,7 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             mapping = self.mapping.get(subentry_id)
             fetch = self.fetch.get(subentry_id) or _FetchState()
             out[subentry_id] = {
+                "fit_cache": self.fit_cache.get(subentry_id),
                 "model": model.to_dict() if model else None,
                 "log": self.log.get(subentry_id, []),
                 "eval": self.eval_errors.get(subentry_id, []),
@@ -511,7 +519,10 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
                     or real_end != self.known_until.get(subentry_id)
                     or self._expired(subentry_id, cfg, now)
                 ):
+                    started = perf_counter()
                     self._rebuild(subentry_id, cfg, now)
+                    self.work["rebuilds"] += 1
+                    self.work["last_rebuild_ms"] = round((perf_counter() - started) * 1000, 2)
                     changed = True
             except Exception:
                 _LOGGER.exception("Price update failed for %s", subentry_id)
@@ -759,6 +770,7 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             return
         self.pairs[subentry_id] = rows
         self._mapping_vat[subentry_id] = cfg.vat
+        self.work["mapping_fits"] += 1
         self.mapping[subentry_id] = fit_retail_mapping(
             [
                 (dt_util.as_local(datetime.fromtimestamp(ms / 1000, tz=UTC)), spot, buy)
@@ -803,7 +815,31 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
                 if only is not None and subentry_id != only:
                     continue
                 try:
-                    await self._refit_local(subentry_id, cfg)
+                    fit_key = [
+                        dt_util.now().date().isoformat(),
+                        str(dt_util.get_default_time_zone()),
+                        cfg.price_entity,
+                        cfg.temp_history_entity,
+                        cfg.wind_entity,
+                        cfg.fit_days,
+                    ]
+                    if (
+                        not fetch
+                        and self.fit_cache.get(subentry_id, {}).get("key") == fit_key
+                        and self.models.get(subentry_id)
+                        and self.shape.get(subentry_id)
+                    ):
+                        self.work["cache_hits"] += 1
+                    else:
+                        started = perf_counter()
+                        self.fit_cache.pop(subentry_id, None)
+                        self.work["fits"] += 1
+                        if await self._refit_local(subentry_id, cfg):
+                            self.fit_cache[subentry_id] = {
+                                "key": fit_key,
+                                "mae": self.fit_mae[subentry_id],
+                            }
+                        self.work["last_fit_ms"] = round((perf_counter() - started) * 1000, 2)
                 except Exception:
                     # Never let a bad fit skip the rebuild below (or other subentries).
                     _LOGGER.exception("Refitting the local price model failed; keeping the old fit")
@@ -827,7 +863,7 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
                         state.next_fetch = now
             await self._async_tick(force_rebuild=True, force_local=force_local)
 
-    async def _refit_local(self, subentry_id: str, cfg: PriceForecastConfig) -> None:
+    async def _refit_local(self, subentry_id: str, cfg: PriceForecastConfig) -> bool:
         # 1) Daily ridge. A successful fit replaces the stored model; an
         #    insufficient one leaves the previous model (or the seed) in place.
         rows: list[tuple[float, float, float]] = []
@@ -839,7 +875,7 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
                 cfg.wind_entity,
                 cfg.fit_days,
             )
-        fitted = fit(rows)
+        fitted = await self.hass.async_add_executor_job(fit, rows) if rows else None
         if fitted is not None:
             self.models[subentry_id] = fitted
         model = self.models.get(subentry_id)
@@ -852,9 +888,13 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             end = dt_util.start_of_local_day()
             start = end - timedelta(days=SHAPE_FIT_DAYS)
             hourly = await async_hourly_price_rows(self.hass, cfg.price_entity, start, end)
-            shape = fit_intraday_shape(hourly)
+            shape = (
+                await self.hass.async_add_executor_job(fit_intraday_shape, hourly) if hourly else {}
+            )
             if shape:
                 self.shape[subentry_id] = shape
+                return fitted is not None
+        return False
 
     async def _refresh_local(
         self, subentry_id: str, cfg: PriceForecastConfig, now: datetime

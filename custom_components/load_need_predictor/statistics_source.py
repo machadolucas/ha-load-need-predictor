@@ -120,11 +120,8 @@ async def async_daily_delivered_kwh(
 ) -> float | None:
     """Energy (kWh) delivered over ``[start, end]`` — the capture's training target.
 
-    The capture job passes the trailing 24 h ending at capture time; that keeps
-    the 23:00–24:00 hour that a calendar-day read would drop (at a 23:55 capture
-    the day's last hour isn't compiled yet, and the next day's read is a
-    different day, so it was never counted). Normalised to kWh whatever the
-    meter's own energy unit.
+    Endpoints are UTC instants for the same local schedule on consecutive
+    days. Normalise to kWh whatever the meter's own energy unit.
     """
     return await async_statistic_change(hass, entity_id, start, end, {"energy": "kWh"})
 

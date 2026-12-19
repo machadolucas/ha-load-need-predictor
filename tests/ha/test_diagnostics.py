@@ -53,7 +53,7 @@ async def test_diagnostics_structure_and_redaction(hass: HomeAssistant) -> None:
     entry = await _setup(hass)
     diag = await async_get_config_entry_diagnostics(hass, entry)
 
-    assert set(diag) == {"hub", "loads", "forecasts"}
+    assert set(diag) == {"hub", "loads", "forecasts", "work"}
     sid = next(iter(diag["loads"]))
     load = diag["loads"][sid]
 

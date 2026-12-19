@@ -190,6 +190,7 @@ async def test_anchor_pins_full_after_sustained_idle(hass: HomeAssistant, freeze
     reserve = hass.states.get(eid).attributes["reserve_forecast"]
     assert reserve["target_entity"] == _TARGET
     assert reserve["version"] == 2
+    assert hass.states.get(eid).attributes["reserve_shadow"]["candidate_24h"] > 0
     assert reserve["floor_pct"] == 35
     assert reserve["showers"] == 2
     assert reserve["shower_kwh"] == pytest.approx(2.93, abs=0.005)

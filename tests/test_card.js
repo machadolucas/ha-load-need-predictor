@@ -134,3 +134,21 @@ test("appliance shadow activity never promises cold-water subtraction", () => {
   assert.match(card.shadowRoot.innerHTML, /Appliance water attribution is unvalidated/);
   assert.match(card.shadowRoot.innerHTML, /stored heat is unchanged by this analysis/);
 });
+
+test("a tank tick updates its own block without serializing price slots", () => {
+  const { card } = loadCard();
+  const hass = makeHass({});
+  hass.entities.price = { platform: "load_need_predictor", device_id: "forecast", translation_key: "price_forecast", entity_id: "sensor.price" };
+  hass.devices.forecast = { name: "Prices" };
+  hass.states["sensor.price"] = { state: "0.12", attributes: {
+    data_today: [], toJSON() { throw new Error("serialized the price payload"); }
+  }};
+  card.hass = hass;
+  const blocks = [{}, {}];
+  card.shadowRoot.querySelectorAll = () => blocks;
+  card._renderForecast = () => { throw new Error("rendered unchanged forecast"); };
+  hass.states["sensor.tank"] = { ...hass.states["sensor.tank"], state: "51" };
+  card.hass = hass;
+  assert.equal(blocks.filter(b => b.outerHTML).length, 1);
+  assert.match(blocks.find(b => b.outerHTML).outerHTML, /51/);
+});

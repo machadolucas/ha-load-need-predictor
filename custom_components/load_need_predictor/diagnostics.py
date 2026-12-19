@@ -15,6 +15,7 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
+from .evaluation import backtest, reserve_metrics
 from .persistence import model_to_dict, tank_to_dict
 from .runtime import LoadNeedPredictorConfigEntry
 from .tank_observation import prune_observation, summarize_observation
@@ -136,6 +137,9 @@ async def async_get_config_entry_diagnostics(
                 else None
             ),
             "tank_observations": _observation_diagnostics(load.tank_observations.get(subentry_id)),
+            "jobs": async_redact_data(load.jobs.get(subentry_id, {}), {"target"}),
+            "forward_minutes": backtest(load.training.get(subentry_id, []), cfg.rated_power_kw),
+            "reserve_errors_kwh": reserve_metrics(load.validation.get(subentry_id, {})),
             "training_rows": len(load.training.get(subentry_id, [])),
             "recent_training": load.training.get(subentry_id, [])[-_RECENT_ROWS:],
             "eval_errors": load.eval_errors.get(subentry_id, [])[-_RECENT_ROWS:],
@@ -160,6 +164,7 @@ async def async_get_config_entry_diagnostics(
             }
 
     return {
+        "work": {"load": dict(load.work), "forecast": dict(forecast.work) if forecast else {}},
         "hub": async_redact_data(dict(entry.data), _REDACT),
         "loads": loads,
         "forecasts": forecasts,

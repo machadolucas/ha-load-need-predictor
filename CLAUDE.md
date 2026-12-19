@@ -249,32 +249,23 @@ are otherwise independent. The `ConfigSubentry` API is relatively new; the
   `deficit_minutes`, recomputes `pending_owed` via `open_cycle(need, deficit)`
   and pushes. (Closing a few-hours-old cycle found little on-time and rolled
   ~the whole ask into backlog on top of a fresh need.)
-- **Capture window** = `statistics_source.capture_window(now)`, read with
-  `statistic_during_period` (blends 5-min short-term stats) — a calendar-day
-  read at 23:55 never counted 23:00–24:00. `end = floor₅ₘᵢₙ(utcnow − 1 min)`
-  (23:55:00 → 23:50: the last bucket is compiled ~10 s *after* its period, and
-  the API silently returns what exists; flooring also drops seconds/µs);
-  `start` = the same local wall-clock time on the previous day, so daily
-  captures **tile exactly** — including DST days, where that is 23/25 elapsed
-  hours (a fixed 24 h would leave a 1-hour hole/overlap). Endpoints are UTC.
-  Commanded on-time for the clean gate uses the same window; the row stays
-  keyed by today's date and records `capture_window_start`/`_end`.
-- **Energy-balance demand** (tank-tracked + calibrated loads): each capture
-  snapshots the control ledger `tank.deficit_kwh` onto the row as
-  `tank_deficit_end_kwh` + `tank_deficit_end_at` (when sampled). When the
-  previous date's row has one too **and** its timestamp is within
-  `ENERGY_BALANCE_TOL` (15 min) of this window's start (and this snapshot of
-  its end) — a same-date row alone doesn't prove the spans meet —
-  `demand_kwh = max(0, actual + end_today − end_prev)` (energy in − ΔSoC over the
-  same 24 h; pure `energy_balance_demand`) is stored and is what the gain, eval
-  errors and refit learn from, with the row counted **clean** — the backlog is
-  accounted for, so the heavy-draw refill days (~40 % on a calibrated tank)
-  stop being thrown away and biasing the gain low. `is_valid_delivery` still
-  gates on the raw actual. Without both snapshots the clean-cycle gate above
-  applies unchanged. **A captured row is immutable**: a re-predict after the
-  capture on the same date still pushes and publishes, but leaves the row
-  (gain, features, prediction) alone — the observation was judged against it,
-  and a refit divides it by the row's gain.
+- **Forward comparison** in `forward.py` freezes the first scheduled prediction
+  per local date. Subsequent requests update the published plan and `replan`.
+  Nightly capture matures consecutive prediction boundaries with recorder data
+  up to the last compiled five-minute interval. A missed date, a shifted
+  schedule or an interrupted trusted tank generation excludes the window.
+  The old trailing capture window remains for migration and untagged rows.
+- **Energy balance** uses the cumulative energy and raw deficit sampled on the
+  same two tracker ticks. Cross-check metered delivery against recorder and
+  rated power before gating on balanced demand. Plain loads retain the
+  clean-cycle gate. Completed rows never train twice.
+- **Experiments** in `evaluation.py` are observation only. The scheduler reads
+  `reserve_forecast` v2. Never substitute `reserve_shadow` for it. Inspect
+  paired metrics over at least 30 qualifying forward observations and obtain
+  review before promoting a model. Historical comparisons are exploratory.
+- **Local price fits** are cached per local date, time zone and input config.
+  Only successful fits with a shape are reusable. Manual refresh bypasses the
+  cache. Dashboard state dependencies use immutable HA state identities.
 - **Tank deficit only when tracked**: the tank override (predict, the live
   result, the balance snapshot) applies only when
   `LoadConfig.tank_tracking_enabled` (the tracker's own predicate —

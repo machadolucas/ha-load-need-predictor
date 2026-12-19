@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.18.0 — 2026-12-19
+
+- Freeze scheduled predictions and score them between consecutive scheduled
+  runs. Compare metered heat with the change in stored heat, including skips
+  and large refills. Keep prior calibration and record replans separately.
+- Compare candidate demand and reserve forecasts in diagnostics with paired
+  forward metrics. Keep the existing scheduler input and require manual review.
+- Reuse successful daily local price fits across restarts, move fitting off
+  the event loop and update only changed dashboard sections.
+
 ## 0.17.1 — 2026-12-19
 
 - Require fresh heating evidence before a repeat full-tank anchor. Protect meter

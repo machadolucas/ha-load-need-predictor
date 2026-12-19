@@ -70,8 +70,11 @@ from homeassistant.util.unit_conversion import (
 from . import occupancy
 from .const import DOMAIN, TANK_TICK_SECONDS
 from .coordinator import LoadNeedPredictorCoordinator
+from .evaluation import loss_at, track_losses
 from .models import LoadConfig
-from .reserve import ReserveForecast, ReserveState, build_reserve_forecast
+from .predictor import FeatureVector, predict_kwh
+from .recovery import instant
+from .reserve import ReserveForecast, ReserveState, build_reserve_forecast, calibrated_profile
 from .runtime import LoadNeedPredictorConfigEntry
 from .source_health import appliance_offline, appliance_state, source_health_warnings
 from .tank_model import (
@@ -171,6 +174,7 @@ class TankResult:
     observation: dict = field(default_factory=dict)
     observation_enabled: bool = False
     reserve_forecast: ReserveForecast | None = None
+    reserve_shadow: dict | None = None
 
 
 class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
@@ -190,6 +194,7 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         )
         self._load = load
         self._unsub: callable | None = None
+        self._unsub_people = None
         self._unsub_motion: callable | None = None
         self._motion_seen: set[str] = set()
         self._appliance_changed: set[str] = set()
@@ -233,6 +238,9 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         if self._unsub is not None or not self.has_tanks:
             return
         self._unsub = async_track_time_interval(self.hass, self._handle_tick, TICK_INTERVAL)
+        people = {eid for cfg in self.tank_configs().values() for eid in cfg.person_entities}
+        if people:
+            self._unsub_people = async_track_state_change_event(self.hass, people, self._presence)
         motion_entities = {
             entity_id
             for cfg in self.tank_configs().values()
@@ -247,6 +255,14 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
             self._unsub_motion = async_track_state_change_event(
                 self.hass, motion_entities, self._record_motion
             )
+
+    @callback
+    def _presence(self, event):
+        new = event.data.get("new_state")
+        if new is None or new.state in ("home", "unavailable", "unknown"):
+            for sid, cfg in self.tank_configs().items():
+                if event.data["entity_id"] in cfg.person_entities:
+                    self._load.validation.get(sid, {}).pop("away_since", None)
 
     @callback
     def _record_motion(self, event) -> None:
@@ -283,6 +299,9 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         if self._unsub is not None:
             self._unsub()
             self._unsub = None
+        if self._unsub_people:
+            self._unsub_people()
+            self._unsub_people = None
         if self._unsub_motion is not None:
             self._unsub_motion()
             self._unsub_motion = None
@@ -467,6 +486,35 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
 
         tick = apply_tick(state, params, inputs)
         self._load.tanks[sid] = tick.state
+        saved = self._load.validation.setdefault(sid, {})
+        sources = [
+            cfg.delivered_energy_entity,
+            cfg.water_total_entity,
+            cfg.heating_active_entity,
+            cfg.delivered_runtime_entity,
+            cfg.rated_power_kw,
+            *cfg.person_entities,
+        ]
+        if sources != saved.get("sources"):
+            saved.clear()
+            saved["sources"] = sources
+        valid = (
+            tick.energy_reading_valid
+            and tick.state.energy_baseline_kwh is not None
+            and tick.state.calibrated
+            and tick.state.cycle_clean
+            and not tick.standby_capped
+            and (not cfg.water_total_entity or tick.draw_source == "meter")
+        )
+        if not valid or not saved.get("valid") or elapsed_s > 300 or elapsed_s < 0:
+            saved["generation"] = now_iso
+            saved.pop("origins", None)
+        saved["valid"] = valid
+        if inputs.people_home or not cfg.person_entities or elapsed_s > 300 or elapsed_s < 0:
+            saved.pop("away_since", None)
+        elif not instant(saved.get("away_since")):
+            saved["away_since"] = now_iso
+        saved.pop("latest", None)
 
         if (
             cfg.tank_boost_soc_pct is not None
@@ -549,6 +597,7 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
             result.quality_warnings.append("Shower observations unavailable")
         try:
             result.reserve_forecast = self._reserve_forecast(sid, cfg, state, tick, inputs, now)
+            result.reserve_shadow = saved.get("latest")
         except Exception:  # noqa: BLE001 - optional forecast cannot break tank tracking
             _LOGGER.exception("Tank reserve forecast failed for load %s", sid)
         return result, tick.anchored or tick.cutoff or observation_changed
@@ -596,7 +645,10 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
             )
         )
         occupied_at = None
-        if away and cfg.guests_calendar_entity:
+        saved = self._load.validation.setdefault(sid, {})
+        since = instant(saved.get("away_since"))
+        shadow_away = bool(since and now - since >= timedelta(hours=12) and not guests)
+        if (away or shadow_away) and cfg.guests_calendar_entity:
             calendar = self.hass.states.get(cfg.guests_calendar_entity)
             start = calendar.attributes.get("start_time") if calendar else None
             if isinstance(start, str) and (event := dt_util.parse_datetime(start)) is not None:
@@ -605,9 +657,7 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
                     occupied_at = event
 
         draw_args = (inputs.e_base, inputs.e_draw_per_person, inputs.empty_house_factor)
-        return build_reserve_forecast(
-            state,
-            cfg.reserve_preferences,
+        options = dict(
             local_now=local_now,
             target_entity=target,
             capacity_kwh=tick.capacity_kwh,
@@ -624,7 +674,7 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
             ),
             away_draw_kw=fallback_draw_kwh(*draw_args, 0, tick.standby_w_now, 60),
             away=away,
-            occupied_at=occupied_at,
+            occupied_at=occupied_at if away else None,
             sources_available=(
                 inputs.energy_counter_kwh is not None
                 and inputs.heating_on is not None
@@ -633,6 +683,45 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
                 and (not cfg.water_total_entity or tick.draw_source == "meter")
             ),
         )
+
+        live = build_reserve_forecast(state, cfg.reserve_preferences, **options)
+        try:
+            model = self._load.model_for(sid)
+            people = max(1, len(cfg.person_entities))
+            daily = predict_kwh(model, FeatureVector(people_home=people, guests=float(guests)))
+            standby = options["standby_kw"]
+            rates, coverage = calibrated_profile(state, now, daily, standby)
+            options.update(
+                away=shadow_away,
+                occupied_at=occupied_at if shadow_away else None,
+                away_draw_kw=max(0, predict_kwh(model, FeatureVector(0)) / 24 - standby),
+            )
+            trial = build_reserve_forecast(
+                state, cfg.reserve_preferences, shadow_rates=rates, **options
+            )
+            saved["latest"] = {
+                "at": now.isoformat(),
+                "active_24h": loss_at(live, 24),
+                "candidate_24h": loss_at(trial, 24),
+                "coverage": coverage,
+                "standby_24h": round(standby * 24, 4),
+                "occupied_draw_24h": round(sum(rates), 4),
+                "away": shadow_away,
+                "valid": saved.get("valid", False),
+            }
+            if saved.get("valid"):
+                track_losses(
+                    saved,
+                    now,
+                    live,
+                    trial,
+                    tick.state.energy_baseline_kwh,
+                    tick.state.deficit_kwh,
+                    saved["generation"],
+                )
+        except Exception:
+            _LOGGER.exception("Could not compare reserve forecasts for %s", sid)
+        return live
 
     def _number(
         self, entity_id: str | None, *, temperature: bool = False, humidity: bool = False

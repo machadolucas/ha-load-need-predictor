@@ -146,48 +146,32 @@ class LoadNeedPredictorCard extends HTMLElement {
     if (!this._hass) return;
     const devices = this._devices();
 
-    // The tank-charge sensor updates every minute, unlike the daily primary —
-    // it must be watched too or the bar would go stale until midnight.
-    const eids = devices.flatMap((d) => {
-      const ids = [d.keys[d.type === "load" ? TK.loadPrimary : TK.forecastPrimary]];
-      if (d.keys[TK.tankSoc]) ids.push(d.keys[TK.tankSoc]);
-      return ids;
+    // HA replaces immutable State objects. Keep the forecast DOM and its
+    // large price vectors untouched when only the minute tank tick changes.
+    const signature = this._discovery?.sig || "";
+    const reset = this._fingerprint !== signature;
+    const prev = this._watched || [];
+    const changed = [];
+    this._watched = devices.map((d, i) => {
+      const primary = this._hass.states[d.keys[d.type === "load" ? TK.loadPrimary : TK.forecastPrimary]];
+      const tank = this._hass.states[d.keys[TK.tankSoc]];
+      if (!reset && prev[i] && primary === prev[i].primary && tank === prev[i].tank) return prev[i];
+      changed.push(i);
+      return { primary, tank, html: this._renderDevice(d) };
     });
-    const watched = eids.map((eid) => this._hass.states[eid]);
-    // State objects are immutable and replaced on change, so an identity match
-    // means nothing this card shows moved — skip even building the fingerprint.
-    const prev = this._watched;
-    const same =
-      this._fingerprint !== null &&
-      prev &&
-      prev.length === watched.length &&
-      watched.every((s, i) => s === prev[i]);
-    this._watched = watched;
-    if (same && this._fpDiscovery === this._discovery) return;
-
-    // Only rebuild when something the card shows actually changed — avoids
-    // thrashing the DOM on every unrelated state update HA pushes.
-    const fp = JSON.stringify({
-      cfg: this._config,
-      exp: [...this._toggled.entries()].sort(),
-      feedback: [...this._feedback.entries()],
-      dev: this._discovery ? this._discovery.sig : "",
-      st: eids.map((eid, i) => {
-        const s = watched[i];
-        return [eid, s ? [s.state, s.last_updated, s.attributes] : "none"];
-      }),
-    });
-    this._fpDiscovery = this._discovery;
-    if (fp === this._fingerprint) return;
-    this._fingerprint = fp;
-
-    const title = this._config.title;
-    let body;
-    if (!devices.length) {
-      body = `<div class="empty">No Load Need Predictor loads or forecasts found.</div>`;
-    } else {
-      body = devices.map((d) => this._renderDevice(d)).join("");
+    this._fingerprint = signature;
+    if (!reset) {
+      if (!changed.length) return;
+      const blocks = this.shadowRoot.querySelectorAll?.(".content > .block");
+      if (blocks && blocks.length === devices.length) {
+        for (const i of changed) blocks[i].outerHTML = this._watched[i].html;
+        return;
+      }
     }
+    const title = this._config.title;
+    const body = devices.length
+      ? this._watched.map((w) => w.html).join("")
+      : `<div class="empty">No Load Need Predictor loads or forecasts found.</div>`;
 
     this.shadowRoot.innerHTML = `
       <style>${STYLES}</style>
