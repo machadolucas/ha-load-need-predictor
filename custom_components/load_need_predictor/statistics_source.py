@@ -35,7 +35,7 @@ def _is_on(value: str) -> bool:
         return True
     try:
         return float(text) > 0.0
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return False
 
 
@@ -80,7 +80,7 @@ def _finite(value) -> float | None:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return None
     return number if math.isfinite(number) else None
 
@@ -199,7 +199,9 @@ async def async_recorded_level(
     levels = [
         (abs(state.last_updated - when), level)
         for state in history.get(entity_id, [])
-        if (level := _finite(state.state)) is not None and state.attributes.get("calibrated")
+        if isinstance(state, State)
+        and (level := _finite(state.state)) is not None
+        and state.attributes.get("calibrated")
     ]
     return min(levels)[1] if levels else None
 
@@ -225,7 +227,7 @@ def _on_minutes(states: list[State], start: datetime, end: datetime) -> float:
 
 
 async def async_commanded_minutes(
-    hass: HomeAssistant, entity_id: str, start: datetime, end: datetime
+    hass: HomeAssistant, entity_id: str | None, start: datetime, end: datetime
 ) -> float | None:
     """Minutes ``entity_id`` was switched ON over ``[start, end)``, from history.
 

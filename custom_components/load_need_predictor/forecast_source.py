@@ -31,7 +31,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from math import isfinite
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 from homeassistant.const import UnitOfTemperature
@@ -54,7 +54,7 @@ def _finite_float(value: Any) -> float | None:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return None
     return number if isfinite(number) else None
 
@@ -68,7 +68,7 @@ def _parse_canonical_forecast_gw(forecast: list) -> list[tuple[datetime, datetim
             raw_end = entry.get("end")
             end = dt_util.parse_datetime(raw_end) if raw_end is not None else None
             value = _finite_float(entry["value"])
-        except (AttributeError, TypeError, ValueError, KeyError):
+        except AttributeError, TypeError, ValueError, KeyError:
             continue
         if when is None or value is None or (raw_end is not None and end is None):
             continue
@@ -92,7 +92,7 @@ def _parse_legacy_series_gw(attributes: Mapping) -> list[tuple[datetime, float]]
         try:
             when = datetime.fromtimestamp(point[0] / 1000, tz=UTC)
             value = _finite_float(point[1])
-        except (TypeError, ValueError, IndexError, KeyError, OverflowError, OSError):
+        except TypeError, ValueError, IndexError, KeyError, OverflowError, OSError:
             continue
         if value is not None:
             out.append((when, value))
@@ -177,7 +177,8 @@ async def async_daily_temp_forecast(hass: HomeAssistant, weather_entity: str) ->
     state = hass.states.get(weather_entity)
     unit = state.attributes.get("temperature_unit") if state is not None else None
     convert = unit in TemperatureConverter.VALID_UNITS and unit != UnitOfTemperature.CELSIUS
-    forecasts = (response or {}).get(weather_entity, {}).get("forecast", [])
+    answer = cast(dict[str, Any], response or {})
+    forecasts = answer.get(weather_entity, {}).get("forecast", [])
     out: dict[date, float] = {}
     for entry in forecasts:
         try:
@@ -185,7 +186,7 @@ async def async_daily_temp_forecast(hass: HomeAssistant, weather_entity: str) ->
             temp = _finite_float(entry.get("temperature"))
             low_raw = entry.get("templow")
             low = _finite_float(low_raw)
-        except (AttributeError, TypeError, ValueError):
+        except AttributeError, TypeError, ValueError:
             continue
         if when is None or temp is None or (low_raw is not None and low is None):
             continue
@@ -265,7 +266,7 @@ async def _daily_means(
             try:
                 if mean is not None:
                     per_day[int(_row_start_s(row))] = mean
-            except (KeyError, TypeError, ValueError, OverflowError):
+            except KeyError, TypeError, ValueError, OverflowError:
                 continue
         result[entity_id] = per_day
     return result
@@ -322,7 +323,7 @@ async def async_hourly_price_rows(
         try:
             when = datetime.fromtimestamp(_row_start_s(row), tz=UTC)
             rows.append((dt_util.as_local(when), mean))
-        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        except KeyError, TypeError, ValueError, OverflowError, OSError:
             continue
     return rows
 
@@ -392,7 +393,7 @@ def real_price_slots(state: State | None) -> list[tuple[datetime, datetime, floa
                 raw_end = item.get("end")
                 end = dt_util.parse_datetime(str(raw_end)) if raw_end is not None else None
                 buy = _finite_float(item["buy"])
-            except (TypeError, ValueError, KeyError):
+            except TypeError, ValueError, KeyError:
                 continue
             if start is None or start.tzinfo is None or buy is None:
                 continue

@@ -12,7 +12,7 @@ HORIZONS = (6, 12, 24, 48, 72)
 def loss_at(forecast, hours):
     """Interpolate cumulative loss exactly at a lead time, including partial hours."""
     start = datetime.fromisoformat(forecast["generated_at"])
-    last_t = last_y = 0
+    last_t = last_y = 0.0
     for point in forecast["losses"][1:]:
         t = (datetime.fromisoformat(point["by"]) - start).total_seconds() / 3600
         if t >= hours:
@@ -117,8 +117,8 @@ def eligible(row):
 
 def backtest(rows, rated_kw=3.0, *, forward_only=True):
     """Pair candidates on common dates and never backfill a missing forward forecast."""
-    history = []
-    pairs = {}
+    history: list[dict] = []
+    pairs: dict[str, tuple[list[float], list[float]]] = {}
     for row in sorted(rows, key=lambda x: x["date"]):
         if not eligible(row):
             continue

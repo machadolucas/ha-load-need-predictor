@@ -101,7 +101,7 @@ def _sensor_id(hass: HomeAssistant, sid: str, key: str) -> str | None:
 def _is_number(value: str) -> bool:
     try:
         float(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return False
     return True
 

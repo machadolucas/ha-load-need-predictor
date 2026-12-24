@@ -27,6 +27,7 @@ import logging
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 from functools import partial
+from typing import Any, cast
 
 from homeassistant.const import STATE_HOME, STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
@@ -217,6 +218,7 @@ async def async_guest_equivalents(
         _LOGGER.debug("Could not read guest events from %s: %s", calendar_entity, err)
         return GUEST_FALLBACK_FACTOR if guests_active(hass, calendar_entity) else 0.0
 
-    events = (response or {}).get(calendar_entity, {}).get("events", [])
+    answer = cast(dict[str, Any], response or {})
+    events = answer.get(calendar_entity, {}).get("events", [])
     longest = max((event_hours(ev) for ev in events), default=0.0)
     return guest_factor(longest)

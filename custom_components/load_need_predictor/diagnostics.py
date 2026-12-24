@@ -148,13 +148,13 @@ async def async_get_config_entry_diagnostics(
     forecasts: dict[str, Any] = {}
     forecast = runtime.forecast
     if forecast is not None:
-        for subentry_id, cfg in forecast.forecast_configs().items():
-            result = (forecast.data or {}).get(subentry_id)
+        for subentry_id, price_cfg in forecast.forecast_configs().items():
+            prices = (forecast.data or {}).get(subentry_id)
             model = forecast.models.get(subentry_id)
             forecasts[subentry_id] = {
-                "config": async_redact_data(vars(cfg), _REDACT),
+                "config": async_redact_data(vars(price_cfg), _REDACT),
                 "model": model.to_dict() if model else None,
-                "result": {**vars(result), "slots": result.slots[:8]} if result else None,
+                "result": {**vars(prices), "slots": prices.slots[:8]} if prices else None,
                 "log_rows": len(forecast.log.get(subentry_id, [])),
                 "recent_log": forecast.log.get(subentry_id, [])[-_RECENT_ROWS:],
                 "shape": forecast.shape.get(subentry_id),

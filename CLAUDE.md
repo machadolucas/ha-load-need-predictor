@@ -4,10 +4,10 @@ Working notes for AI agents and future-me. Read this before changing code.
 
 **Status (alpha):** built incrementally in milestones (see the approved plan at
 `~/.claude/plans/i-want-to-build-compressed-backus.md` — the *why*; this file is
-the *how*). The locked dev/HA test environment uses Python 3.14.10 and HA 2026.11.1; HACS runtime minimum remains in hacs.json.
-GitHub Actions runs Tests (Ruff lint/format and pytest with a 90% coverage
-gate) and Validate (hassfest and HACS) on pushes and pull requests. Validate
-also runs daily. The workflows use Node.js 24 actions and the locked Python 3.14.10 / HA 2026.11.1 dev environment.
+the *how*). GitHub Actions runs Tests (Ruff, mypy, the card and pytest with a 90%
+coverage gate, plus the oldest supported Core) and Validate (hassfest and HACS) on
+pushes and pull requests. See [Dev workflow](#dev-workflow). Validate also runs
+daily.
 The manifest lists `lovelace` as a soft dependency for the dashboard resource
 registration; repository topics identify this as a Home Assistant custom
 integration for HACS validation.
@@ -74,8 +74,7 @@ floor. Temperature/water are **logged only**, not used in the prediction.
   inputs, the published `data_today` sensor, accuracy metrics).
 
 The two capabilities share only the hub's two daily times; their state and tests
-are otherwise independent. The `ConfigSubentry` API is relatively new; the
-`homeassistant` floor in `hacs.json` tracks it.
+are otherwise independent. The oldest supported Core is in `hacs.json`.
 
 ### Modules (`custom_components/load_need_predictor/`)
 
@@ -641,20 +640,29 @@ shows is published as sensor attributes — the card itself holds no model logic
 
 ## Dev workflow
 
-The `uv.lock` environment is for development and tests only: Python is
-pinned to 3.14.10, and Home Assistant 2026.11.1 is selected by an explicit
-uv override because pytest-homeassistant-custom-component 0.13.375 declares
-HA 2026.10.4. The integration's HACS runtime minimum in `hacs.json` is
-unchanged. Root conftest loads Home Assistant and the plugin only when both
-are installed; otherwise pure tests remain runnable with pytest alone. The
-compatibility shim for the plugin's removed logger helper raises if called.
+The `uv.lock` environment is for development and tests only: Python 3.14.10 and
+Home Assistant 2026.12.3, selected by an explicit uv override because
+pytest-homeassistant-custom-component 0.13.375 pins HA 2026.10.4. Core's own
+SQLAlchemy goes with it, and habluetooth is held at Core's version because the
+plugin doesn't pin it and 10.x breaks every test. Root conftest loads Home
+Assistant and the plugin only when both are installed; otherwise pure tests
+remain runnable with pytest alone. The compatibility shim for the plugin's
+removed logger helper raises if called.
 
 ```bash
 uv sync --locked
 uv run pytest
-uv run ruff check . && uv run ruff format --check .
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+tools/test_core.sh 2026.11.0   # another release, or "latest"
 ```
 
+CI also runs the tests on the oldest supported release (`hacs.json`) on every
+push and on the newest one every Monday. A test fails when Core announces in the
+log that something this integration uses will be removed (`no_deprecated_core_use`).
+
+- **Anything that reads the recorder gets a test in `tests/ha/test_recorder.py`**,
+  against a real database. A mocked recorder returns whatever the test expects: the
+  one-hour shift and the rolling sensor (v0.18.1) both passed at 96% coverage.
 - Pure tests (`test_predictor`/`test_features`/`test_models`) load their module
   via `importlib`, so the logic needs no HA — **keep those modules HA-free**. The
   `tests/ha/` tests use `pytest-homeassistant-custom-component`.
@@ -703,8 +711,5 @@ the legacy SVG.
 `brands/icon.svg`, `brands/icon.png` and `brands/icon@2x.png` retain the legacy
 artwork for reference. They are not the source of the current bundled images.
 
-Local brand images need no manifest branding key or upstream brands PR. Keep
-the existing Home Assistant minimum in `hacs.json`: earlier supported versions
-can use the integration without the bundled icon. Legacy HACS catalog displays
-may use different artwork; no upstream submission is required for local images
-in Home Assistant 2026.3+.
+Local brand images need no manifest branding key or upstream brands PR. Legacy
+HACS catalog displays may use different artwork.

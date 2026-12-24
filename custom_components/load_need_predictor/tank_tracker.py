@@ -54,9 +54,10 @@ import logging
 import math
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from typing import Any
 
 from homeassistant.const import UnitOfEnergy, UnitOfTemperature, UnitOfVolume
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
@@ -193,9 +194,9 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
             hass, _LOGGER, config_entry=entry, name=f"{DOMAIN}_tank", update_interval=None
         )
         self._load = load
-        self._unsub: callable | None = None
-        self._unsub_people = None
-        self._unsub_motion: callable | None = None
+        self._unsub: CALLBACK_TYPE | None = None
+        self._unsub_people: CALLBACK_TYPE | None = None
+        self._unsub_motion: CALLBACK_TYPE | None = None
         self._motion_seen: set[str] = set()
         self._appliance_changed: set[str] = set()
         self._appliance_change_counts: dict[str, int] = {}
@@ -338,10 +339,10 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
             return None
         try:
             value = float(state.state)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return None
         unit = state.attributes.get("unit_of_measurement")
-        unit = (aliases or {}).get(unit, unit)
+        unit = (aliases or {}).get(unit or "", unit)
         if unit not in converter.VALID_UNITS:
             if (entity_id, unit) not in self._warned_units:
                 self._warned_units.add((entity_id, unit))
@@ -657,7 +658,7 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
                     occupied_at = event
 
         draw_args = (inputs.e_base, inputs.e_draw_per_person, inputs.empty_house_factor)
-        options = dict(
+        options: dict[str, Any] = dict(
             local_now=local_now,
             target_entity=target,
             capacity_kwh=tick.capacity_kwh,
@@ -668,7 +669,7 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
             standby_kw=tick.standby_w_now / 1000,
             fallback_draw_kw=fallback_draw_kwh(
                 *draw_args,
-                max(1, len(cfg.person_entities), inputs.people_home + int(guests)),
+                max(1, len(cfg.person_entities), (inputs.people_home or 0) + int(guests)),
                 tick.standby_w_now,
                 60,
             ),
@@ -746,7 +747,7 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
                     value, state.attributes.get("unit_of_measurement"), UnitOfTemperature.CELSIUS
                 )
             return value if math.isfinite(value) else None
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return None
 
     def _appliance_activity(self, entity_ids: tuple[str, ...]) -> bool | None:
@@ -890,10 +891,9 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
                     previous.cycle_cutoff_mark_kwh is not None
                     or previous.cycle_display_lift_kwh > 0
                     or bool(
-                        previous.last_cutoff_iso
-                        and previous.cycle_start_iso
-                        and dt_util.parse_datetime(previous.last_cutoff_iso)
-                        >= dt_util.parse_datetime(previous.cycle_start_iso)
+                        (cutoff := instant(previous.last_cutoff_iso))
+                        and (cycle_start := instant(previous.cycle_start_iso))
+                        and cutoff >= cycle_start
                     )
                 ),
                 tick_cold_kh=(

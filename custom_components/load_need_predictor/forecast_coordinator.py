@@ -35,7 +35,7 @@ from datetime import UTC, date, datetime, timedelta
 from math import isfinite
 from time import perf_counter
 
-from homeassistant.core import HomeAssistant, State, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, State, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
@@ -163,6 +163,12 @@ def _next_issue_fetch(after: datetime) -> datetime:
     return candidate if candidate > after else candidate + timedelta(hours=1)
 
 
+def _section(payload: dict, key: str) -> dict:
+    """A saved sub-dict, or an empty one if it is missing or damaged."""
+    value = payload.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def _local_from_ms(ms: float) -> datetime:
     return dt_util.as_local(datetime.fromtimestamp(ms / 1000, tz=UTC))
 
@@ -245,10 +251,15 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         self._store = PredictorStore(hass, entry.entry_id, ".forecast")
         self._lock = asyncio.Lock()
         self._closing = False  # set by async_flush: no further saves
-        self._unsub_tick = None
+        self._unsub_tick: CALLBACK_TYPE | None = None
         # Local fallback model.
         self.models: dict[str, FittedModel | None] = {}
-        self.work = {"fits": 0, "cache_hits": 0, "mapping_fits": 0, "rebuilds": 0}
+        self.work: dict[str, float] = {
+            "fits": 0,
+            "cache_hits": 0,
+            "mapping_fits": 0,
+            "rebuilds": 0,
+        }
         self.fit_cache: dict[str, dict] = {}
         self.fit_mae: dict[str, float | None] = {}
         self.shape: dict[str, dict[str, float]] = {}
@@ -320,16 +331,16 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             mapping = RetailMapping.from_dict(payload.get("mapping"))
             if mapping is not None:
                 self.mapping[subentry_id] = mapping
-            cache = payload.get("wattcast") if isinstance(payload.get("wattcast"), dict) else {}
+            cache = _section(payload, "wattcast")
             self.wattcast[subentry_id] = WattcastSeries.from_dict(cache.get("series"))
             self.fetched_at[subentry_id] = _parse_iso(cache.get("fetched_at"))
-            fetch = payload.get("fetch") if isinstance(payload.get("fetch"), dict) else {}
+            fetch = _section(payload, "fetch")
             next_fetch = _parse_iso(fetch.get("next_fetch"))
             if next_fetch is not None and next_fetch - now > _MAX_RESTORED_BACKOFF:
                 next_fetch = None
             try:
                 failures = max(0, int(fetch.get("failures") or 0))
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 failures = 0
             self.fetch[subentry_id] = _FetchState(
                 # None (a pre-fix payload) → derived from fetched_at on the first tick.
@@ -494,7 +505,7 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
                     else:
                         verdict, reason = self._judge(subentry_id, outcome.series, now)
                         if verdict == "degraded":
-                            self._on_fetch_degraded(subentry_id, cfg, reason, now)
+                            self._on_fetch_degraded(subentry_id, cfg, reason or "", now)
                         elif verdict == "unchanged":
                             self._on_fetch_unchanged(subentry_id, cfg, now)
                         else:
@@ -1195,7 +1206,7 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
                     hours = sum(v is not None for v in actual_vec or ())
                     actual = None
                     if hours >= EVAL_MIN_ACTUAL_HOURS:
-                        actual = daily_mean(actual_vec)
+                        actual = daily_mean(actual_vec or ())
                     elif not hours:
                         # No hourly LTS at all → the daily mean (exact day only).
                         actual = await async_daily_price_mean(
@@ -1227,7 +1238,9 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
                             if not pairs:
                                 continue
                             forecast, observed = zip(*pairs, strict=True)
-                            scores[src] = round(hourly_mae(forecast, observed), 5)
+                            if (error := hourly_mae(forecast, observed)) is None:
+                                continue
+                            scores[src] = round(error, 5)
                             pred_mean = sum(forecast) / len(pairs)
                             actual_mean = sum(observed) / len(pairs)
                             daily_errors[src] = round(abs(pred_mean - actual_mean), 5)

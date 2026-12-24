@@ -6,31 +6,47 @@ dependencies = []
 
 [dependency-groups]
 dev = [
-  "homeassistant==2026.11.1",
+  "homeassistant==2026.12.3",
+  "mypy==2.5.0",
   "pytest==9.0.3",
   "pytest-cov==7.1.0",
   "pytest-homeassistant-custom-component==0.13.375",
-  "ruff==0.17.5",
+  "ruff==0.17.8",
 ]
 
 [tool.uv]
 package = false
-# Python 3.14.10 is the exact dev/test interpreter. HACS runtime minimum
-# stays in hacs.json.
-# Plugin 0.13.375 pins HA 2026.10.4; override only its dev dependency
-# to test against HA 2026.11.1.
-override-dependencies = ["homeassistant==2026.11.1"]
+# Python 3.14.10 is the exact dev/test interpreter. The oldest supported Core is
+# in hacs.json, and CI tests it too.
+# Plugin 0.13.375 (the newest) pins HA 2026.10.4 with its SQLAlchemy. Test on the
+# Core that is live instead, with the versions that Core itself pins.
+override-dependencies = ["homeassistant==2026.12.3", "sqlalchemy==2.1.9"]
+# Not pinned by the plugin, and any 10.x breaks every test.
+constraint-dependencies = ["habluetooth==7.2.1"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q -p no:homeassistant -p no:respx"
 asyncio_mode = "auto"
+filterwarnings = ['error::DeprecationWarning:custom_components\.load_need_predictor.*']
 # Pure unit modules do not instantiate HA. Root enables the test plugin
 # only when both HA and the plugin are installed. HACS runtime minimum
 # remains in hacs.json.
 
+[tool.mypy]
+python_version = "3.14"
+ignore_missing_imports = true
+explicit_package_bases = true
+check_untyped_defs = true
+files = ["custom_components/load_need_predictor"]
+
+[[tool.mypy.overrides]]
+# Most of this module is an experiment that is about to be removed.
+module = "custom_components.load_need_predictor.tank_observation"
+ignore_errors = true
+
 [tool.ruff]
-target-version = "py313"
+target-version = "py314"
 line-length = 100
 
 [tool.ruff.lint]

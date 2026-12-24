@@ -95,7 +95,7 @@ def _num(value: Any) -> float | None:
         return None
     try:
         out = float(value)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return None
     return out if math.isfinite(out) else None
 
@@ -112,7 +112,7 @@ def _parse_time(epoch: Any, iso: Any) -> datetime | None:
     if ts is not None:
         try:
             return datetime.fromtimestamp(ts, UTC)
-        except (OverflowError, OSError, ValueError):
+        except OverflowError, OSError, ValueError:
             pass
     if isinstance(iso, str) and iso:
         try:
@@ -206,8 +206,8 @@ class WattcastSeries:
                 continue
             start = _parse_time(row[0], None)
             k = _num(row[1])
-            vals = [_num(v) for v in row[2:6]]
-            if start is None or k is None or any(v is None for v in vals):
+            vals = [value for v in row[2:6] if (value := _num(v)) is not None]
+            if start is None or k is None or len(vals) != 4:
                 continue
             forecast[start] = ForecastPoint(start, int(k), *vals)
         if not known and not forecast:
@@ -868,13 +868,15 @@ def shared_hour_scores(
             candidates.append(source)
     if len(candidates) < 2:
         return {}
-    return {
-        source: round(
-            sum(abs(vectors[source][i] - actual[i]) for i in sorted(common)) / len(common),
-            5,
-        )
-        for source in candidates
-    }
+    scores = {}
+    for source in candidates:
+        errors = [
+            abs(predicted - observed)
+            for i in sorted(common)
+            if (predicted := vectors[source][i]) is not None and (observed := actual[i]) is not None
+        ]
+        scores[source] = round(sum(errors) / len(common), 5)
+    return scores
 
 
 def cheapest_window_regret(
@@ -883,9 +885,9 @@ def cheapest_window_regret(
     """Extra €/kWh paid in the selected contiguous window versus hindsight."""
     candidates = []
     for start in range(min(len(forecast), len(actual)) - window_slots + 1):
-        predicted = forecast[start : start + window_slots]
-        observed = actual[start : start + window_slots]
-        if all(value is not None for value in (*predicted, *observed)):
+        predicted = [v for v in forecast[start : start + window_slots] if v is not None]
+        observed = [v for v in actual[start : start + window_slots] if v is not None]
+        if len(predicted) == len(observed) == window_slots:
             candidates.append((sum(predicted), sum(observed)))
     if not candidates or window_slots <= 0:
         return None
@@ -897,15 +899,15 @@ def cheapest_window_regret(
 def hourly_mae(pred: Sequence[float | None], actual: Sequence[float | None]) -> float | None:
     """Mean |pred − actual| over hours where both exist (None if none do)."""
     errors = [
-        abs(p - a)
+        abs(predicted - observed)
         for p, a in zip(pred, actual, strict=False)
-        if _num(p) is not None and _num(a) is not None
+        if (predicted := _num(p)) is not None and (observed := _num(a)) is not None
     ]
     return sum(errors) / len(errors) if errors else None
 
 
 def daily_mean(vec: Sequence[float | None]) -> float | None:
-    values = [v for v in vec if _num(v) is not None]
+    values = [value for v in vec if (value := _num(v)) is not None]
     return sum(values) / len(values) if values else None
 
 
@@ -944,4 +946,8 @@ def select_primary(
             continue
         candidates.append(src)
         common = paired
-    return min(candidates, key=lambda src: math.fsum(float(scores[src][-i]) for i in common))
+
+    def total(src: str) -> float:
+        return math.fsum(v for i in common if (v := _num(scores[src][-i])) is not None)
+
+    return min(candidates, key=total)

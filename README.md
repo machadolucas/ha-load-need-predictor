@@ -25,9 +25,7 @@ Both forecast the *forecastable* thing — never day-to-day hot-water demand.
 
 Home Assistant 2026.3+ uses the icon bundled in
 `custom_components/load_need_predictor/brand/`; no upstream brands submission is
-needed for the local icon. The integration's existing minimum Home Assistant
-version is unchanged. Earlier supported versions can run the integration
-without this artwork. Legacy HACS catalog displays may use different artwork.
+needed for the local icon. Legacy HACS catalog displays may use different artwork.
 
 The current artwork master is `brands/icon-master.png`. The older
 `brands/icon.svg`, `brands/icon.png` and `brands/icon@2x.png` are legacy assets.
@@ -702,19 +700,19 @@ Prediction, price and tank-model tests run independently of Home Assistant.
 The configuration-mapping tests live under `tests/ha/` because their constants
 import HA’s `Platform` enum; they remain part of the complete suite.
 
-The `uv.lock` environment is for development and tests only: Python is
-pinned to 3.14.10, and Home Assistant 2026.11.1 is selected by an explicit
-uv override because pytest-homeassistant-custom-component 0.13.375 declares
-HA 2026.10.4. The integration's HACS runtime minimum in `hacs.json` is
-unchanged. Root conftest loads Home Assistant and the plugin only when both
-are installed; otherwise pure tests remain runnable with pytest alone. The
-compatibility shim for the plugin's removed logger helper raises if called.
+The `uv.lock` environment is for development and tests only: Python 3.14.10 and
+Home Assistant 2026.12.3, selected by an explicit uv override because the test
+plugin (pytest-homeassistant-custom-component 0.13.375) pins an older release.
+The oldest supported release is in `hacs.json`, and CI tests it too. Root conftest
+loads Home Assistant and the plugin only when both are installed; otherwise pure
+tests remain runnable with pytest alone. The compatibility shim for the plugin's
+removed logger helper raises if called.
 
 ```bash
-# Full dev/HA tests use Python 3.14.10 and HA 2026.11.1; HACS runtime minimum remains in hacs.json:
 uv sync --locked
 uv run pytest
-uv run ruff check . && uv run ruff format --check .
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+tools/test_core.sh 2026.11.0   # any other release, or "latest"
 ```
 
 The prediction model

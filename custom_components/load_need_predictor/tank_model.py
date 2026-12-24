@@ -1130,7 +1130,7 @@ def _resolve_draw(
         return _WaterTick(
             0.0, "none", True, 0.0, reading, now_iso, reading_changed_iso, cadence, 0.0
         )
-    if reading is not None:
+    if reading is not None and state.water_baseline_l is not None:
         span_inputs = inputs
         if reading == state.water_suspect_l and state.water_suspect_iso:
             span_inputs = replace(inputs, now_iso=state.water_suspect_iso)

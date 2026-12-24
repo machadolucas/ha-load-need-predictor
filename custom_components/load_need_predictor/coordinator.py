@@ -164,7 +164,7 @@ class PublishedTarget:
                 target_entity=data.get("target_entity"),
                 date=str(data.get("date", "")),
             )
-        except (KeyError, TypeError, ValueError):
+        except KeyError, TypeError, ValueError:
             return None
 
 
@@ -234,21 +234,17 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         configs = self.load_configs()
         for subentry_id, payload in data.items():
             published = checked(PublishedTarget.from_dict, payload.get("published"))
-            cfg = configs.get(subentry_id)
+            if (current := configs.get(subentry_id)) is None:
+                continue
             attempt = payload.get("last_push")
             if (
-                cfg
-                and cfg.target_number_entity
+                current.target_number_entity
                 and isinstance(attempt, dict)
-                and attempt.get("entity") == cfg.target_number_entity
+                and attempt.get("entity") == current.target_number_entity
                 and isinstance(attempt.get("ok"), bool)
             ):
-                self._last_push[subentry_id] = (cfg.target_number_entity, attempt["ok"])
-            if (
-                published is not None
-                and cfg is not None
-                and published.target_entity == cfg.target_number_entity
-            ):
+                self._last_push[subentry_id] = (current.target_number_entity, attempt["ok"])
+            if published is not None and published.target_entity == current.target_number_entity:
                 self._published[subentry_id] = published
 
     def _runtime_snapshot(self) -> dict:
@@ -301,7 +297,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         for sid, saved in list(self.tank_observations.items()):
             try:
                 self.tank_observations[sid] = prune_observation(saved, now_iso)
-            except (TypeError, ValueError, AttributeError, KeyError, OverflowError):
+            except TypeError, ValueError, AttributeError, KeyError, OverflowError:
                 _LOGGER.warning("Ignoring malformed tank observation history")
                 self.tank_observations.pop(sid, None)
 
@@ -389,7 +385,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         try:
             value = float(state.state)
             return value if math.isfinite(value) else None
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return None
 
     async def async_build_snapshot(self, cfg: LoadConfig) -> dict:
@@ -850,6 +846,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         prev_end = prev.get("tank_deficit_end_kwh") if prev is not None else None
         if (
             tank_end is not None
+            and prev is not None
             and prev_end is not None
             and _balance_spans_match(prev, window, snapshot_at)
         ):
@@ -933,28 +930,20 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         returns None and the seeds stand. The online gain keeps handling
         residual drift on top.
         """
+        state = self.model_for(subentry_id)
         rows = [
-            r
+            (r["people_home"], kwh, 0.0, r.get("gain") or state.gain)
             for r in self.training.get(subentry_id, [])
             if r.get("data_quality")
             and r.get("clean_cycle", True)
             and not r.get("guests")  # see ``learn``
-            and _learning_kwh(r) is not None
+            and (kwh := _learning_kwh(r)) is not None
             and r.get("people_home") is not None
         ]
         if len(rows) < MIN_REFIT_SAMPLES:
             return
-        state = self.model_for(subentry_id)
         fit = refit_occupancy_params(
-            [
-                (
-                    r["people_home"],
-                    _learning_kwh(r),
-                    r.get("guests") or 0.0,
-                    r.get("gain") or state.gain,
-                )
-                for r in rows
-            ],
+            rows,
             guest_bonus=state.guest_bonus,
             empty_house_factor=state.empty_house_factor,
         )

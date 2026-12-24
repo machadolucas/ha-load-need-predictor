@@ -34,7 +34,7 @@ def checked(factory, data, default=None):
         ):
             raise ValueError("model bounds")
         return obj
-    except (ValueError, TypeError, AttributeError, OverflowError, KeyError):
+    except ValueError, TypeError, AttributeError, OverflowError, KeyError:
         _LOGGER.warning("Ignoring invalid saved %s section", factory.__name__)
         return default
 
@@ -46,7 +46,7 @@ def rows(payload):
             continue
         try:
             date.fromisoformat(row.get("date", ""))
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             continue
         if all(
             row.get(k) is None or number(row[k])
@@ -84,7 +84,7 @@ def price_rows(history):
             continue
         try:
             date.fromisoformat(row.get("date", ""))
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             continue
         if any(
             row.get(k) is not None and not number(row[k])

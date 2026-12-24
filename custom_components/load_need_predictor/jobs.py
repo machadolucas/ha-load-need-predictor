@@ -15,7 +15,7 @@ import logging
 from collections.abc import Awaitable
 from datetime import timedelta
 
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_change, async_track_time_interval
 from homeassistant.util import dt as dt_util
 
@@ -40,8 +40,8 @@ class PredictorJobs:
     def __init__(self, hass: HomeAssistant, entry: LoadNeedPredictorConfigEntry) -> None:
         self.hass = hass
         self.entry = entry
-        self._recovery = None
-        self._unsubs: list[callable] = []
+        self._recovery: CALLBACK_TYPE | None = None
+        self._unsubs: list[CALLBACK_TYPE] = []
 
     @callback
     def async_start(self) -> None:

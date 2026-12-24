@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-import voluptuous as vol
+import probatio as vol
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
@@ -196,9 +196,10 @@ async def async_setup_entry(
         _report_shower_comfort,
     )
     runtime = entry.runtime_data
+    entities: list[SensorEntity]
     for subentry_id, subentry in entry.subentries.items():
         if subentry.subentry_type == SUBENTRY_TYPE_LOAD:
-            entities: list[SensorEntity] = [
+            entities = [
                 PredictorSensor(runtime.load, subentry_id, subentry, description)
                 for description in SENSORS
             ]
@@ -211,9 +212,7 @@ async def async_setup_entry(
         elif (
             subentry.subentry_type == SUBENTRY_TYPE_PRICE_FORECAST and runtime.forecast is not None
         ):
-            entities: list[SensorEntity] = [
-                PriceForecastSensor(runtime.forecast, subentry_id, subentry)
-            ]
+            entities = [PriceForecastSensor(runtime.forecast, subentry_id, subentry)]
             entities.extend(
                 ForecastValueSensor(runtime.forecast, subentry_id, subentry, description)
                 for description in FORECAST_VALUE_SENSORS

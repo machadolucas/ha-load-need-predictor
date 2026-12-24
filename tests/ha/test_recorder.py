@@ -8,6 +8,7 @@ keeps no running total. Both silently cost days of learning once.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from homeassistant.components.recorder.models import StatisticMeanType
@@ -18,7 +19,13 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
+from custom_components.load_need_predictor.forecast_source import (
+    async_daily_price_mean,
+    async_hourly_price_rows,
+)
+from custom_components.load_need_predictor.occupancy import async_count_residents_home
 from custom_components.load_need_predictor.statistics_source import (
+    async_commanded_minutes,
     async_daily_delivered_kwh,
     async_recorded_level,
     async_runtime_energy,
@@ -84,11 +91,17 @@ async def test_a_rolling_sensor_has_no_daily_reading(hass: HomeAssistant) -> Non
     )
 
 
+async def _set(hass, freezer, entity_id, minute, value, attributes=None) -> None:
+    """Record one state, ``minute`` minutes after noon."""
+    freezer.move_to(NOON + timedelta(minutes=minute))
+    hass.states.async_set(entity_id, value, attributes)
+    await async_wait_recording_done(hass)
+
+
 async def _record(hass, freezer, *states) -> None:
     for minute, value, calibrated in states:
-        freezer.move_to(NOON + timedelta(minutes=minute))
-        hass.states.async_set("sensor.charge", value, {"calibrated": calibrated, "minute": minute})
-        await async_wait_recording_done(hass)
+        attributes = {"calibrated": calibrated, "minute": minute}
+        await _set(hass, freezer, "sensor.charge", minute, value, attributes)
 
 
 async def test_recorded_level_is_the_nearest_one(hass: HomeAssistant, freezer) -> None:
@@ -109,3 +122,44 @@ async def test_recorded_level_is_unknown_after_an_outage(hass: HomeAssistant, fr
     """The last value from before an outage must not stand in for a later one."""
     await _record(hass, freezer, (0, "80.0", True), (300, "55.0", True))
     assert await async_recorded_level(hass, "sensor.charge", NOON + timedelta(hours=2)) is None
+
+
+async def test_commanded_minutes_include_a_run_from_before(hass: HomeAssistant, freezer) -> None:
+    """Already on at the start, off after 20 min, on again for the last 30 min."""
+    for minute, value in ((0, "on"), (80, "off"), (150, "on"), (400, "off")):
+        await _set(hass, freezer, "switch.heater", minute, value)
+    start = NOON + timedelta(minutes=60)
+    end = NOON + timedelta(minutes=180)
+    assert await async_commanded_minutes(hass, "switch.heater", start, end) == pytest.approx(50)
+    assert await async_commanded_minutes(hass, "switch.never_seen", start, end) is None
+
+
+async def test_residents_are_counted_by_time_at_home(hass: HomeAssistant, freezer) -> None:
+    """Home for 13 of the last 24 h counts; home right now after a long trip doesn't."""
+    for minute, entity_id, value in (
+        (0, "person.a", "home"),
+        (1, "person.b", "not_home"),
+        (13 * 60, "person.a", "not_home"),
+        (23 * 60, "person.b", "home"),
+    ):
+        await _set(hass, freezer, entity_id, minute, value)
+    freezer.move_to(NOON + timedelta(hours=24))
+    assert await async_count_residents_home(hass, ["person.a", "person.b"]) == 1
+
+
+@pytest.mark.parametrize(("month", "day", "hours"), [(3, 29, 23), (10, 25, 25), (1, 10, 24)])
+async def test_daily_price_covers_the_local_day(hass: HomeAssistant, month, day, hours) -> None:
+    """Also on the days the clocks change, when a day has 23 or 25 hours."""
+    await hass.config.async_set_time_zone("Europe/Helsinki")
+    first = datetime(2026, month, day, tzinfo=ZoneInfo("Europe/Helsinki"))
+    start = dt_util.as_utc(first)
+    rows = [
+        # The day itself costs 10 c, every hour around it 90 c.
+        {"start": start + timedelta(hours=h), "mean": 0.1 if 0 <= h < hours else 0.9}
+        for h in range(-30, 60)
+    ]
+    await _import(hass, "sensor.price", rows, total=False, unit="EUR/kWh", unit_class=None)
+    assert await async_daily_price_mean(hass, "sensor.price", first) == pytest.approx(0.1)
+    following = dt_util.as_utc(first + timedelta(days=1))
+    listed = await async_hourly_price_rows(hass, "sensor.price", start, following)
+    assert len(listed) == hours and {price for _, price in listed} == {0.1}

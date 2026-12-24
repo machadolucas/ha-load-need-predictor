@@ -29,7 +29,7 @@ if (
     def _unused_old_logger_helper(*args: object) -> None:
         raise AssertionError(
             "pytest-homeassistant-custom-component 0.13.375 legacy logger helper "
-            "is unsupported on HA 2026.11.1"
+            "is unsupported on this Home Assistant release"
         )
 
     if not hasattr(logger, "_clear_logger_overwrites"):

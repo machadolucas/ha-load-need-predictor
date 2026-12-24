@@ -116,7 +116,7 @@ class FittedModel:
                 intercept=float(data["intercept"]),
                 n=int(data["n"]),
             )
-        except (KeyError, TypeError, ValueError, OverflowError):
+        except KeyError, TypeError, ValueError, OverflowError:
             return None
         if (
             len(model.means) != FEATURE_COUNT

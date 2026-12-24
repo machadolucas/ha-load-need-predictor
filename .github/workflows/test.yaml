@@ -3,6 +3,13 @@ name: Tests
 on:
   push:
   pull_request:
+  schedule:
+    # Every Monday, to hear about a breaking Home Assistant release from a test.
+    - cron: "40 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   lint-and-test:
@@ -10,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: '3.14.10'
       - run: uv sync --locked
@@ -18,9 +25,34 @@ jobs:
         run: uv run ruff check .
       - name: Ruff format check
         run: uv run ruff format --check .
+      - name: Types
+        run: uv run mypy
+      - name: Card behavior
+        run: node --test tests/test_card.js
       - name: Pytest
         run: >-
           uv run pytest
           --cov=custom_components/load_need_predictor
           --cov-report=term-missing
           --cov-fail-under=90
+
+  minimum-core:
+    name: Oldest supported Home Assistant
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: '3.14.10'
+      - run: tools/test_core.sh "$(jq -r .homeassistant hacs.json)"
+
+  latest-core:
+    name: Newest Home Assistant
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: '3.14.10'
+      - run: tools/test_core.sh latest

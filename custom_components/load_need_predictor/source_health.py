@@ -156,7 +156,7 @@ def _problem(hass: HomeAssistant, source: _Source) -> str | None:
         number = float(value)
         if not math.isfinite(number):
             return "numeric reading is not finite"
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return "expected a numeric reading"
     unit = state.attributes.get("unit_of_measurement")
     if source.kind == "humidity" and (unit != "%" or not 0 <= number <= 100):

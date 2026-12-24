@@ -15,7 +15,7 @@ def instant(value):
         return None
     try:
         when = dt_util.parse_datetime(value)
-    except (ValueError, OverflowError):
+    except ValueError, OverflowError:
         return None
     return when if when and when.utcoffset() is not None else None
 
@@ -26,7 +26,7 @@ def target_value(hass, target):
         return None
     try:
         value = float(state.state)
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return None
     return value if math.isfinite(value) else None
 
