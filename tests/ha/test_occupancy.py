@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from homeassistant.core import HomeAssistant, State, SupportsResponse
 from homeassistant.util import dt as dt_util
 
@@ -182,3 +183,45 @@ async def test_async_guest_equivalents_fallback_without_service(hass: HomeAssist
     assert await occ.async_guest_equivalents(hass, "calendar.guests") == occ.GUEST_FALLBACK_FACTOR
     hass.states.async_set("calendar.guests", "off")
     assert await occ.async_guest_equivalents(hass, "calendar.guests") == 0.0
+
+
+# ── overnight stays ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "stays"),
+    [
+        ("2026-12-21T17:00:00+02:00", "2026-12-21T23:00:00+02:00", False),  # dinner
+        ("2026-12-12T18:00:00+02:00", "2026-12-13T02:00:00+02:00", False),  # a late party
+        ("2026-12-12T10:00:00+02:00", "2026-12-13T00:00:00+02:00", False),  # a long day
+        ("2026-12-12T21:00:00+02:00", "2026-12-13T12:00:00+02:00", True),
+        ("2026-12-13T01:30:00+02:00", "2026-12-13T09:00:00+02:00", True),  # a late arrival
+        ("2026-12-30T18:00:00+02:00", "2027-01-04T12:00:00+02:00", True),
+        ("2027-03-27T20:00:00+02:00", "2027-03-28T10:00:00+03:00", True),  # clocks go forward
+        ("2026-12-30T16:00:00+00:00", "2026-12-31T10:00:00+00:00", True),  # in UTC
+        ("2026-12-30", "2027-01-02", True),  # all day
+        ("2026-12-30", "", False),
+    ],
+)
+async def test_which_visits_are_overnight_stays(hass: HomeAssistant, start, end, stays) -> None:
+    await hass.config.async_set_time_zone("Europe/Helsinki")
+    found = occ.overnight_stays([{"start": start, "end": end}])
+    assert bool(found) is stays
+
+
+async def test_stays_come_in_time_order_and_only_from_a_calendar_that_answers(
+    hass: HomeAssistant,
+) -> None:
+    await hass.config.async_set_time_zone("Europe/Helsinki")
+    assert await occ.async_guest_stays(hass, "calendar.guests") is None  # not loaded yet
+    hass.states.async_set("calendar.guests", "off")
+    assert await occ.async_guest_stays(hass, "calendar.guests") is None  # no such action
+
+    late = {"start": "2026-12-30T18:00:00+02:00", "end": "2027-01-04T12:00:00+02:00"}
+    early = {"start": "2026-12-12T21:00:00+02:00", "end": "2026-12-13T12:00:00+02:00"}
+    _register_events(hass, [late, early])
+    stays = await occ.async_guest_stays(hass, "calendar.guests")
+    assert [start[:10] for start, _end in stays] == ["2026-12-12", "2026-12-30"]
+
+    hass.states.async_set("calendar.guests", "unavailable")
+    assert await occ.async_guest_stays(hass, "calendar.guests") is None

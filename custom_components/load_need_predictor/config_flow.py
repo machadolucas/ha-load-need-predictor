@@ -44,6 +44,7 @@ from .const import (
     CONF_PRICE_SERIES_ENTITY,
     CONF_RATED_POWER_KW,
     CONF_RESERVE_FLOOR_PCT,
+    CONF_RESERVE_GUEST_SHOWERS,
     CONF_RESERVE_SHOWER_LITERS,
     CONF_RESERVE_SHOWERS,
     CONF_SHOWER_HUMIDITY_ENTITY,
@@ -224,6 +225,10 @@ def _load_schema(defaults: dict) -> vol.Schema:
             vol.Optional(
                 CONF_RESERVE_SHOWERS,
                 default=defaults.get(CONF_RESERVE_SHOWERS, ReservePreferences.showers),
+            ): selector.NumberSelector(selector.NumberSelectorConfig(min=0, max=6, step=1)),
+            vol.Optional(
+                CONF_RESERVE_GUEST_SHOWERS,
+                default=defaults.get(CONF_RESERVE_GUEST_SHOWERS, ReservePreferences.guest_showers),
             ): selector.NumberSelector(selector.NumberSelectorConfig(min=0, max=6, step=1)),
             vol.Optional(
                 CONF_RESERVE_SHOWER_LITERS,

@@ -52,6 +52,7 @@ def test_forecast_contract_and_loss_horizon():
         "charge_pct",
         "floor_pct",
         "showers",
+        "guest_showers",
         "shower_kwh",
         "quality",
         "anchor_age_hours",
@@ -81,6 +82,39 @@ def test_custom_shower_preferences_and_quality():
     assert forecast["quality"] == "normal"
     assert _forecast(uncertainty_kwh=3.0)["quality"] == "degraded"
     assert _forecast(sources_available=False)["quality"] == "degraded"
+
+
+def test_guests_who_stay_add_their_showers():
+    assert _forecast()["guest_showers"] == 0
+    stay = _forecast(guests_staying=True)
+    assert (stay["showers"], stay["guest_showers"]) == (4, 2)
+    off = _forecast(
+        guests_staying=True, preferences=reserve.ReservePreferences(showers=3, guest_showers=0)
+    )
+    assert (off["showers"], off["guest_showers"]) == (3, 0)
+
+
+def test_the_stay_in_progress_comes_before_the_next_one():
+    def pair(start, end):
+        return [(_NOW + timedelta(hours=h)).isoformat() for h in (start, end)]
+
+    state = reserve.ReserveState(guest_stays=[pair(-30, -2), pair(50, 90), pair(-1, 20)])
+    assert state.guest_stay(_NOW)[0] == _NOW - timedelta(hours=1)
+    later = _NOW + timedelta(hours=20)
+    assert state.guest_stay(later)[0] == _NOW + timedelta(hours=50)
+    assert state.guest_stay(_NOW + timedelta(hours=90)) is None
+
+    restored = reserve.ReserveState.from_dict(asdict(state))
+    assert restored.guest_stays == state.guest_stays
+
+
+@pytest.mark.parametrize("stays", [None, "x", [["2026-12-30"]], [["a", "b"]], [[1, 2]]])
+def test_unreadable_saved_stays_leave_the_rest_alone(stays):
+    state = reserve.ReserveState(water_entity="sensor.water")
+    state.observe(_NOW, 60, 0.4)
+    restored = reserve.ReserveState.from_dict({**asdict(state), "guest_stays": stays})
+    assert restored.guest_stays == []
+    assert restored.profile == state.profile
 
 
 def test_restore_meter_profile_from_v1_with_obsolete_recovery_fields():

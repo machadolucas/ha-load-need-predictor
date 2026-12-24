@@ -11,6 +11,9 @@ from .tank_model import KWH_PER_LITER_KELVIN
 
 _HOUR = timedelta(hours=1)
 _HORIZON = timedelta(hours=72)
+# Ask for the guests' showers this long before they come: a whole night of cheap
+# hours is then left to heat for them.
+STAY_LEAD = timedelta(hours=24)
 
 
 @dataclass(frozen=True)
@@ -20,6 +23,7 @@ class ReservePreferences:
     floor_pct: float = 35.0
     showers: int = 2
     shower_liters: float = 90.0
+    guest_showers: int = 2  # added while guests stay overnight
 
 
 @dataclass
@@ -44,6 +48,16 @@ class ReserveState:
 
     profile: list[DrawHour] = field(default_factory=lambda: [DrawHour() for _ in range(24)])
     water_entity: str = ""
+    # Overnight stays as (start, end) in ISO format. Kept across restarts, because the
+    # calendar may load later than this integration, or not at all.
+    guest_stays: list[list[str]] = field(default_factory=list)
+
+    def guest_stay(self, now: datetime) -> tuple[datetime, datetime] | None:
+        """The stay in progress, or else the next one that is known."""
+        stays = (
+            (datetime.fromisoformat(a), datetime.fromisoformat(b)) for a, b in self.guest_stays
+        )
+        return min((stay for stay in stays if stay[1] > now), default=None)
 
     def observe(self, now: datetime, elapsed_s: float, metered_kwh: float) -> None:
         """Accumulate valid occupied readings and skip gaps and fallback estimates."""
@@ -74,6 +88,11 @@ class ReserveState:
                     return cls()
         except TypeError, ValueError, OverflowError, AttributeError:
             return cls()
+        try:
+            state.guest_stays = data.get("guest_stays", [])
+            state.guest_stay(datetime.now(UTC))
+        except TypeError, ValueError:
+            state.guest_stays = []  # the calendar is read again within minutes
         return state
 
 
@@ -91,6 +110,7 @@ class ReserveForecast(TypedDict):
     floor_pct: float
     shower_kwh: float
     showers: int
+    guest_showers: int
     anchor_age_hours: float
     quality: str
     away: bool
@@ -116,6 +136,7 @@ def build_reserve_forecast(
     occupied_at: datetime | None = None,
     sources_available: bool = True,
     shadow_rates: list[float] | None = None,
+    guests_staying: bool = False,
 ) -> ReserveForecast:
     """Forecast standing and usage losses from the current tank reading.
 
@@ -127,6 +148,7 @@ def build_reserve_forecast(
     anchor_age = max(timedelta(), now - last_anchor.astimezone(UTC))
     degraded = uncertainty_kwh > 0.1 * capacity_kwh or not sources_available
     shower_kwh = preferences.shower_liters * max(0.0, 40 - cold_in_c) * KWH_PER_LITER_KELVIN
+    guest_showers = preferences.guest_showers if guests_staying else 0
 
     # Checkpoint at each local hour, plus a known arrival between two hours.
     # Step in absolute time after the first boundary, including the repeated DST hour.
@@ -175,7 +197,8 @@ def build_reserve_forecast(
         "capacity_kwh": capacity_kwh,
         "floor_pct": preferences.floor_pct,
         "shower_kwh": round(shower_kwh, 3),
-        "showers": preferences.showers,
+        "showers": preferences.showers + guest_showers,
+        "guest_showers": guest_showers,
         "anchor_age_hours": round(anchor_age.total_seconds() / 3600, 3),
         "quality": "degraded" if degraded else "normal",
         "away": away,

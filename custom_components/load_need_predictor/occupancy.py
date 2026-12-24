@@ -49,6 +49,11 @@ GUEST_LONG_FACTOR = 2.0
 # Used only when the calendar's event list can't be read but it reports "on".
 GUEST_FALLBACK_FACTOR = 1.0
 
+# Guests who are still there at this hour of the night stay overnight.
+STAY_NIGHT_HOUR = 3
+# Stays are read this far ahead, so one that begins while the calendar fails is known.
+STAY_LOOKAHEAD = timedelta(days=7)
+
 
 # ── instantaneous helpers (fallbacks) ────────────────────────────────────────
 
@@ -121,6 +126,27 @@ def guest_factor(
     if max_event_hours <= 0:
         return 0.0
     return long_factor if max_event_hours >= long_hours else short_factor
+
+
+def overnight_stays(events: Iterable[dict]) -> list[list[str]]:
+    """The visits that include a night, as ``[start, end]`` in ISO format, earliest first.
+
+    An evening with guests hardly takes more hot water than any other. Showers come
+    with a night. A date without a time (an all-day event) counts from its midnight.
+    """
+    stays = []
+    for event in events:
+        start = dt_util.parse_datetime(str(event.get("start", "")))
+        end = dt_util.parse_datetime(str(event.get("end", "")))
+        if start is None or end is None:
+            continue
+        start, end = dt_util.as_local(start), dt_util.as_local(end)
+        night = start.replace(hour=STAY_NIGHT_HOUR, minute=0, second=0, microsecond=0)
+        if night < start:
+            night += timedelta(days=1)
+        if night < end:
+            stays.append((start, end))
+    return [[start.isoformat(), end.isoformat()] for start, end in sorted(stays)]
 
 
 # ── history / calendar reads ─────────────────────────────────────────────────
@@ -199,8 +225,28 @@ async def async_guest_equivalents(
     """Guest-equivalent weight from the longest guest visit in the lookahead window."""
     if not calendar_entity:
         return 0.0
+    events = await _async_events(hass, calendar_entity, timedelta(hours=lookahead_hours))
+    if events is None:
+        # Can't enumerate events → fall back to the on/off state.
+        return GUEST_FALLBACK_FACTOR if guests_active(hass, calendar_entity) else 0.0
+    longest = max((event_hours(ev) for ev in events), default=0.0)
+    return guest_factor(longest)
+
+
+async def async_guest_stays(hass: HomeAssistant, calendar_entity: str) -> list[list[str]] | None:
+    """The overnight stays of the coming days; None when the calendar gives no answer."""
+    state = hass.states.get(calendar_entity)
+    if state is None or state.state == STATE_UNAVAILABLE:
+        return None
+    events = await _async_events(hass, calendar_entity, STAY_LOOKAHEAD)
+    return None if events is None else overnight_stays(events)
+
+
+async def _async_events(
+    hass: HomeAssistant, calendar_entity: str, ahead: timedelta
+) -> list[dict] | None:
+    """The calendar's events from now on, those in progress included; None on failure."""
     start = dt_util.now()
-    end = start + timedelta(hours=lookahead_hours)
     try:
         response = await hass.services.async_call(
             "calendar",
@@ -208,17 +254,13 @@ async def async_guest_equivalents(
             {
                 "entity_id": calendar_entity,
                 "start_date_time": start.isoformat(),
-                "end_date_time": end.isoformat(),
+                "end_date_time": (start + ahead).isoformat(),
             },
             blocking=True,
             return_response=True,
         )
     except HomeAssistantError as err:
-        # Can't enumerate events → fall back to the on/off state.
         _LOGGER.debug("Could not read guest events from %s: %s", calendar_entity, err)
-        return GUEST_FALLBACK_FACTOR if guests_active(hass, calendar_entity) else 0.0
-
+        return None
     answer = cast(dict[str, Any], response or {})
-    events = answer.get(calendar_entity, {}).get("events", [])
-    longest = max((event_hours(ev) for ev in events), default=0.0)
-    return guest_factor(longest)
+    return answer.get(calendar_entity, {}).get("events")

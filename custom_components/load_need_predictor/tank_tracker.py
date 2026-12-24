@@ -75,7 +75,13 @@ from .evaluation import loss_at, track_losses
 from .models import LoadConfig
 from .predictor import FeatureVector, predict_kwh
 from .recovery import instant
-from .reserve import ReserveForecast, ReserveState, build_reserve_forecast, calibrated_profile
+from .reserve import (
+    STAY_LEAD,
+    ReserveForecast,
+    ReserveState,
+    build_reserve_forecast,
+    calibrated_profile,
+)
 from .runtime import LoadNeedPredictorConfigEntry
 from .source_health import appliance_offline, appliance_state, source_health_warnings
 from .tank_model import (
@@ -113,6 +119,12 @@ PERSIST_EVERY_TICKS = 15
 # A failed boost push (scheduler target unavailable) keeps the trigger armed but
 # is retried no more often than this, so a dead target can't re-plan every tick.
 BOOST_RETRY_INTERVAL = timedelta(minutes=15)
+
+# The guests calendar is read this often, and with the next tick after it changed.
+# Its entity shows only one visit: a dinner hides the stay that follows it.
+STAYS_EVERY = timedelta(hours=1)
+STAYS_RETRY = timedelta(minutes=5)
+STAYS_TIMEOUT_S = 60
 
 # Spellings of "litres" seen on template/legacy meters that HA's VolumeConverter
 # (which only knows ``L``) would otherwise reject; accepted as before.
@@ -176,6 +188,8 @@ class TankResult:
     observation_enabled: bool = False
     reserve_forecast: ReserveForecast | None = None
     reserve_shadow: dict | None = None
+    # The overnight stay of guests in progress, or the next one that is known.
+    guest_stay: dict[str, str] | None = None
 
 
 class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
@@ -197,6 +211,11 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         self._unsub: CALLBACK_TYPE | None = None
         self._unsub_people: CALLBACK_TYPE | None = None
         self._unsub_motion: CALLBACK_TYPE | None = None
+        self._unsub_calendars: CALLBACK_TYPE | None = None
+        # What each guests calendar last answered (None: nothing, so what was saved
+        # stays valid), and when to ask again (None: with the next tick).
+        self._stays: dict[str, list[list[str]] | None] = {}
+        self._stays_due: datetime | None = None
         self._motion_seen: set[str] = set()
         self._appliance_changed: set[str] = set()
         self._appliance_change_counts: dict[str, int] = {}
@@ -256,6 +275,39 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
             self._unsub_motion = async_track_state_change_event(
                 self.hass, motion_entities, self._record_motion
             )
+        if calendars := self._guest_calendars():
+            self._unsub_calendars = async_track_state_change_event(
+                self.hass, calendars, self._calendar_changed
+            )
+
+    def _guest_calendars(self) -> set[str]:
+        return {
+            cfg.guests_calendar_entity
+            for cfg in self.tank_configs().values()
+            if cfg.guests_calendar_entity
+        }
+
+    @callback
+    def _calendar_changed(self, _event) -> None:
+        self._stays_due = None
+
+    async def _async_read_stays(self) -> None:
+        """Ask the guests calendars for overnight stays.
+
+        Runs beside the ticks: they must go on while a calendar takes its time.
+        """
+        retry = self._stays_due = dt_util.utcnow() + STAYS_RETRY
+        answers = {}
+        try:
+            async with asyncio.timeout(STAYS_TIMEOUT_S):
+                for entity_id in self._guest_calendars():
+                    answers[entity_id] = await occupancy.async_guest_stays(self.hass, entity_id)
+        except TimeoutError:
+            _LOGGER.debug("The guests calendar did not answer in %s s", STAYS_TIMEOUT_S)
+            return
+        self._stays = answers
+        if None not in answers.values() and self._stays_due == retry:
+            self._stays_due = dt_util.utcnow() + STAYS_EVERY
 
     @callback
     def _presence(self, event):
@@ -306,6 +358,9 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         if self._unsub_motion is not None:
             self._unsub_motion()
             self._unsub_motion = None
+        if self._unsub_calendars is not None:
+            self._unsub_calendars()
+            self._unsub_calendars = None
         self._motion_seen.clear()
         self._appliance_changed.clear()
         self._appliance_change_counts.clear()
@@ -409,6 +464,10 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         now_iso = now.isoformat()
         results: dict[str, TankResult] = dict(self.data or {})
         persist_needed = self._ticks % PERSIST_EVERY_TICKS == 0
+        if self._guest_calendars() and (self._stays_due is None or now >= self._stays_due):
+            self.config_entry.async_create_background_task(
+                self.hass, self._async_read_stays(), "lnp-guest-stays"
+            )
 
         for sid, cfg in self.tank_configs().items():
             try:
@@ -599,6 +658,8 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         try:
             result.reserve_forecast = self._reserve_forecast(sid, cfg, state, tick, inputs, now)
             result.reserve_shadow = saved.get("latest")
+            if (reserve := self._load.tank_reserves.get(sid)) and (stay := reserve.guest_stay(now)):
+                result.guest_stay = {"start": stay[0].isoformat(), "end": stay[1].isoformat()}
         except Exception:  # noqa: BLE001 - optional forecast cannot break tank tracking
             _LOGGER.exception("Tank reserve forecast failed for load %s", sid)
         return result, tick.anchored or tick.cutoff or observation_changed
@@ -622,6 +683,11 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
         if state is None or state.water_entity != water_entity:
             state = self._load.tank_reserves[sid] = ReserveState(water_entity=water_entity)
         local_now = dt_util.as_local(now)
+        if not cfg.guests_calendar_entity:
+            state.guest_stays = []
+        elif (stays := self._stays.get(cfg.guests_calendar_entity)) is not None:
+            state.guest_stays = stays
+        stay = state.guest_stay(now)
         guests = occupancy.guests_active(self.hass, cfg.guests_calendar_entity)
         if (
             (inputs.people_home or guests or not cfg.person_entities)
@@ -676,6 +742,7 @@ class TankTracker(DataUpdateCoordinator[dict[str, TankResult]]):
             away_draw_kw=fallback_draw_kwh(*draw_args, 0, tick.standby_w_now, 60),
             away=away,
             occupied_at=occupied_at if away else None,
+            guests_staying=stay is not None and now >= stay[0] - STAY_LEAD,
             sources_available=(
                 inputs.energy_counter_kwh is not None
                 and inputs.heating_on is not None

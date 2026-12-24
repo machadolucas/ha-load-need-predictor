@@ -283,6 +283,7 @@ class TankSocSensor(TankEntity, SensorEntity):
             "shadow_evaluation",
             "reserve_forecast",
             "reserve_shadow",
+            "guest_stay",
             "comfort_risk",
         }
     )
@@ -338,6 +339,7 @@ class TankSocSensor(TankEntity, SensorEntity):
                 {
                     "reserve_forecast": result.reserve_forecast,
                     "reserve_shadow": result.reserve_shadow,
+                    "guest_stay": result.guest_stay,
                 }
                 if result.reserve_forecast is not None
                 else {}

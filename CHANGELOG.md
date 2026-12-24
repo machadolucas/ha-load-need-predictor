@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.19.0 — 2026-12-24
+
+- **More hot water while guests stay, on its own.** From 24 hours before an
+  overnight stay in the guests calendar until it ends, the tank forecast plans for
+  two more showers. Nothing has to be set or undone. Evening visits don't count: they
+  hardly use more hot water than a normal day.
+- The number is adjustable per load (*Extra showers while guests stay overnight*).
+  0 turns it off.
+- The tank sensor's `guest_stay` attribute shows the stay in progress or the next one
+  known, up to seven days ahead.
+
 ## 0.18.1 — 2026-12-24
 
 - Fix the daily forecast that stopped learning when "Delivered runtime sensor" is

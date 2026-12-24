@@ -211,3 +211,9 @@ def test_appliance_context_entity_selection_normalises() -> None:
     assert cfg.cold_appliance_entities == ("binary_sensor.dishwasher", "sensor.washer")
     assert cfg.appliance_household_activity_entities == ("binary_sensor.bathroom",)
     assert load_config_from_data({CONF_NAME: "LVV"}).appliance_household_activity_entities == ()
+
+
+def test_guest_showers_need_no_setting_and_can_be_switched_off() -> None:
+    assert load_config_from_data({"name": "x"}).reserve_preferences.guest_showers == 2
+    off = load_config_from_data({"name": "x", "reserve_guest_showers": 0.0})  # a form's number
+    assert off.reserve_preferences.guest_showers == 0

@@ -75,6 +75,7 @@ CONF_TANK_BOOST_SOC_PCT = "tank_boost_soc_pct"
 # Policy for scheduler consumers of the reserve forecast.
 CONF_RESERVE_FLOOR_PCT = "reserve_floor_pct"
 CONF_RESERVE_SHOWERS = "reserve_showers"
+CONF_RESERVE_GUEST_SHOWERS = "reserve_guest_showers"
 CONF_RESERVE_SHOWER_LITERS = "reserve_shower_liters"
 # Optional observation sources: recorded in shadow mode, never control heating.
 CONF_SHOWER_MOTION_ENTITY = "shower_motion_entity"

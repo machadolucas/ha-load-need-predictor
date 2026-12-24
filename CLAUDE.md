@@ -87,7 +87,7 @@ are otherwise independent. The oldest supported Core is in `hacs.json`.
 | `models.py` | Subentry config → frozen `LoadConfig` / `PriceForecastConfig`; `LoadConfig.tank_tracking_enabled` is the one "is the tank live?" predicate | no |
 | `statistics_source.py` | Load delivery from the recorder (`change` over an arbitrary window via the singular `statistic_during_period`, kWh-normalised) + commanded switch on-time over a window (`async_commanded_minutes`, for deficit carryover) + a past sensor level (`async_recorded_level`); every helper returns `None` on a recorder error, never raises | yes |
 | `forecast_source.py` | Wind series + daily temp forecast + LTS fit rows / realised price (daily + hourly); the Wattcast HTTP fetch (never raises → `WattcastFetch`); real-price slot/pair helpers | yes |
-| `occupancy.py` | Duration-based occupancy: residents home ≥12 h over the trailing 24 h (from history) + guests weighted by visit length (next-24 h calendar); instantaneous fallbacks | yes |
+| `occupancy.py` | Duration-based occupancy: residents home ≥12 h over the trailing 24 h (from history) + guests weighted by visit length (next-24 h calendar); instantaneous fallbacks; overnight stays of the next 7 days | yes |
 | `persistence.py` | `Store` (load: model+training+eval; forecast uses a `.forecast` file) | yes |
 | `actuation.py` | Resilient `number.set_value` push to the scheduler target | yes |
 | `jobs.py` | The two daily jobs; drives both coordinators (each capability step isolated — one failing never skips the other) | yes |
@@ -292,6 +292,12 @@ are otherwise independent. The oldest supported Core is in `hacs.json`.
   same two tracker ticks. Cross-check metered delivery against recorder and
   rated power before gating on balanced demand. Plain loads retain the
   clean-cycle gate. Completed rows never train twice.
+- **Guests must never need a setting.** Overnight stays raise `showers` in
+  `reserve_forecast` by themselves (`STAY_LEAD` before, until the end). Read them from
+  the calendar's event list, not from its entity: that shows one visit only, and an
+  evening entry once hid the overnight one right after it. The read runs beside the
+  ticks (`_async_read_stays`), and the last answer is kept in `ReserveState` across
+  restarts, because the calendar can load later or not at all.
 - **Experiments** in `evaluation.py` are observation only. The scheduler reads
   `reserve_forecast` v2. Never substitute `reserve_shadow` for it. Inspect
   paired metrics over at least 30 qualifying forward observations and obtain

@@ -200,6 +200,13 @@ preferred charge remaining after the planned showers, the number of showers,
 and the volume per shower. The defaults are 35% after two 90 L showers at
 40 °C. With a 12 °C inlet, one such shower represents about 2.93 kWh.
 
+While guests stay overnight, two more showers are planned for, without anything to
+set or undo: from 24 hours before an overnight stay in the guests calendar until it
+ends. A visit is a stay when it lasts past 03:00. Evening visits hardly use more hot
+water and don't count. Change the number under *Extra showers while guests stay
+overnight*; 0 turns it off. The sensor's `guest_stay` attribute shows the stay in
+progress or the next one known, up to seven days ahead.
+
 The forecast projects standing loss and recent metered draw by local clock
 hour. Occupied demand fills gaps in the draw profile. The forecast reports the
 household away after all configured residents have been away for 12 hours with
@@ -212,8 +219,8 @@ Version 2 of `reserve_forecast` publishes `generated_at`, `target_entity`,
 `occupied_at` (a timezone-aware ISO timestamp or `null`). `losses` contains
 `{by, kwh}` points for cumulative expected standing and usage losses, starting
 at zero at `generated_at` and covering 72 hours. `shower_kwh` is for one
-configured shower, `showers` is the count, and `floor_pct` is the preferred
-remaining charge after that count. Poor sensor availability or uncertainty
+configured shower, `showers` is the count, `guest_showers` how many of them are for
+guests, and `floor_pct` is the preferred remaining charge after that count. Poor sensor availability or uncertainty
 above 10% of capacity marks the quality degraded. Load Scheduler sets the
 heating plan and calibration timing. When the linked target reports
 `reserve_mode: unified`, its planner also owns low-charge recovery. The daily

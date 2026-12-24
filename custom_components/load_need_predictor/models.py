@@ -30,6 +30,7 @@ from .const import (
     CONF_PRICE_SERIES_ENTITY,
     CONF_RATED_POWER_KW,
     CONF_RESERVE_FLOOR_PCT,
+    CONF_RESERVE_GUEST_SHOWERS,
     CONF_RESERVE_SHOWER_LITERS,
     CONF_RESERVE_SHOWERS,
     CONF_SHOWER_HUMIDITY_ENTITY,
@@ -145,6 +146,9 @@ def load_config_from_data(data: Mapping) -> LoadConfig:
             showers=int(data.get(CONF_RESERVE_SHOWERS, ReservePreferences.showers)),
             shower_liters=float(
                 data.get(CONF_RESERVE_SHOWER_LITERS, ReservePreferences.shower_liters)
+            ),
+            guest_showers=int(
+                data.get(CONF_RESERVE_GUEST_SHOWERS, ReservePreferences.guest_showers)
             ),
         ),
         target_number_entity=data.get(CONF_TARGET_NUMBER_ENTITY),
