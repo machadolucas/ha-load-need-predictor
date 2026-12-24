@@ -66,6 +66,11 @@ FIT_ROUNDS = 3
 SLOPE_POS_RANGE = (0.5, 3.0)
 SLOPE_NEG_RANGE = (0.0, 3.0)
 
+# An edit of the contract's fees: how many hours must have been re-priced (one odd
+# slot is no edit) and the smallest step that isn't rounding (€/kWh).
+REPRICED_MIN_HOURS = 12
+REPRICED_MIN_STEP = 0.00005
+
 # Intraday shape: a day needs most of its hours to give a meaningful
 # "price − day mean"; buckets shrink toward the hour's all-daytype mean.
 SHAPE_MIN_HOURS = 20
@@ -532,6 +537,25 @@ def fit_retail_mapping(pairs: Sequence[tuple[datetime, float, float]], vat: floa
         n=n,
         mae=mae,
     )
+
+
+def repriced_by_hour(changes: Iterable[tuple[int, float]]) -> dict[int, float]:
+    """What an edit of the contract's fees added to each local hour, else ``{}``.
+
+    ``changes`` holds ``(local hour, new − old price)`` for slots that were already
+    known with the same spot price. Such a slot keeps its price for good, unless
+    the fees themselves are edited, which re-prices the whole list at once. A
+    tariff that simply differs by date never shows up here: its slots are new.
+    """
+    by_hour: dict[int, list[float]] = {}
+    for hour, change in changes:
+        by_hour.setdefault(hour, []).append(change)
+    steps = {hour: _median(values) for hour, values in by_hour.items()}
+    if len(steps) < REPRICED_MIN_HOURS or all(
+        abs(step) < REPRICED_MIN_STEP for step in steps.values()
+    ):
+        return {}
+    return steps
 
 
 # ── Intraday shape (for the daily-mean local forecast) ───────────────────────

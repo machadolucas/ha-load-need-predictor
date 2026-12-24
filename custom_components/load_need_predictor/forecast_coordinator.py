@@ -89,6 +89,7 @@ from .spot_forecast import (
     hourly_mae,
     hourly_vectors,
     prepare_horizon,
+    repriced_by_hour,
     seed_mapping,
     select_primary,
     shared_hour_scores,
@@ -160,6 +161,10 @@ def _next_issue_fetch(after: datetime) -> datetime:
     """The first HH:32 strictly after ``after`` (just past Wattcast's :25 re-issue)."""
     candidate = after.replace(minute=WATTCAST_FETCH_MINUTE, second=0, microsecond=0)
     return candidate if candidate > after else candidate + timedelta(hours=1)
+
+
+def _local_from_ms(ms: float) -> datetime:
+    return dt_util.as_local(datetime.fromtimestamp(ms / 1000, tz=UTC))
 
 
 def _iso(when: datetime | None) -> str | None:
@@ -753,7 +758,11 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         series: WattcastSeries,
         now: datetime,
     ) -> None:
-        """Fold new (spot, buy) pairs into the rolling buffer and refit."""
+        """Fold new (spot, buy) pairs into the rolling buffer and refit.
+
+        When the contract's fees are edited the older pairs move along, so that the
+        mapping prices the coming days with the new fees, not a two-week blend.
+        """
         new: list[tuple[int, float, float]] = []
         if cfg.price_series_entity:
             new = retail_pairs(self._real_slots(cfg.price_series_entity), series)
@@ -762,6 +771,17 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
             if pair is not None:
                 new = [pair]
         buffer = {int(row[0]): row for row in self.pairs.get(subentry_id, [])}
+        step = repriced_by_hour(
+            (_local_from_ms(ms).hour, buy - buffer[ms][2])
+            for ms, spot, buy in new
+            if ms in buffer and abs(spot - buffer[ms][1]) < 0.01
+        )
+        if step:
+            _LOGGER.info("Price forecast %s: the fees changed; moving older prices", subentry_id)
+            buffer = {
+                ms: [ms, spot, buy + step.get(_local_from_ms(ms).hour, 0.0)]
+                for ms, (_ms, spot, buy) in buffer.items()
+            }
         for ms, spot, buy in new:
             buffer[ms] = [ms, spot, buy]
         cutoff = (now - timedelta(days=RETAIL_PAIRS_DAYS)).timestamp() * 1000
@@ -772,11 +792,7 @@ class PriceForecastCoordinator(DataUpdateCoordinator[dict[str, ForecastResult]])
         self._mapping_vat[subentry_id] = cfg.vat
         self.work["mapping_fits"] += 1
         self.mapping[subentry_id] = fit_retail_mapping(
-            [
-                (dt_util.as_local(datetime.fromtimestamp(ms / 1000, tz=UTC)), spot, buy)
-                for ms, spot, buy in rows
-            ],
-            cfg.vat,
+            [(_local_from_ms(ms), spot, buy) for ms, spot, buy in rows], cfg.vat
         )
 
     def _real_slots(self, entity_id: str) -> list[tuple[datetime, datetime, float]]:

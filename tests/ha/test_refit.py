@@ -161,3 +161,19 @@ async def test_refit_skips_without_occupancy_variation(hass: HomeAssistant) -> N
     coordinator._maybe_refit(sid)
 
     assert coordinator.models[sid].e_base == SEED_E_BASE  # not identifiable → unchanged
+
+
+async def test_refit_leaves_out_guest_days(hass: HomeAssistant) -> None:
+    """What guests really use is unknown, so their days would distort the fit."""
+    coordinator = await _coordinator(hass)
+    sid = next(iter(coordinator.load_configs()))
+    n = 15
+    ordinary = _rows(n, base=4.0, slope=1.5)
+    visits = [{**row, "guests": 2.0, "actual_kwh": 8.0} for row in ordinary]
+    coordinator.training[sid] = [*ordinary, *visits]
+
+    coordinator._maybe_refit(sid)
+
+    model = coordinator.models[sid]
+    assert model.e_base == pytest.approx(_blended(SEED_E_BASE, 4.0, n))
+    assert model.e_draw_per_person == pytest.approx(_blended(SEED_E_DRAW_PER_PERSON, 1.5, n))

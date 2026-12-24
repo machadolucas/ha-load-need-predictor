@@ -50,7 +50,7 @@ from custom_components.load_need_predictor.forecast_source import (
     retail_pairs,
 )
 from custom_components.load_need_predictor.sensor import PriceForecastSensor
-from custom_components.load_need_predictor.spot_forecast import parse_wattcast
+from custom_components.load_need_predictor.spot_forecast import SpotPoint, parse_wattcast
 
 _MOD = "custom_components.load_need_predictor.forecast_coordinator"
 _FIXTURE = pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "wattcast_fi_15min.json"
@@ -500,6 +500,89 @@ async def test_mapping_learned_from_series_pairs(hass: HomeAssistant, freezer, w
     attr = fc.data[sid].retail_mapping
     assert set(attr) == {"slope_pos", "slope_neg", "base", "n", "mae"}
     assert attr["n"] == _KNOWN_Q
+
+
+async def test_new_fees_reach_the_forecast_with_the_next_issue(
+    hass: HomeAssistant, freezer, wattcast
+):
+    """A fee change re-prices the price list; two weeks of older prices must follow."""
+    entry, fc, sid = await _setup(hass, freezer)
+    cfg = fc.forecast_configs()[sid]
+
+    def price(when, spot, fee):
+        night = not 7 <= dt_util.as_local(when).hour < 22
+        return _SLOPE * spot / 1000 + _MARGIN + (0.0 if night else 0.02) + fee
+
+    days = 12
+    start = _FC_START - timedelta(days=days)
+    quarters = [(start + i * _Q, _spot(i)) for i in range(days * 96)]
+    known = tuple(SpotPoint(when, spot) for when, spot in quarters)
+    series = dataclasses.replace(fc.wattcast[sid], known=known)
+
+    def update(fee, listed_days):
+        items = [
+            {
+                "start": _local_iso(when),
+                "end": _local_iso(when + _Q),
+                "buy": price(when, spot, fee),
+            }
+            for when, spot in quarters[-96 * listed_days :]
+        ]
+        hass.states.async_set("sensor.nordpool", "0.1", {"data_today": items})
+        fc._update_mapping(sid, cfg, series, _NOW)
+
+    fc.pairs[sid], fc.mapping[sid] = [], None
+    update(0.0, days)
+    assert fc.mapping[sid].mae < 1e-6
+    before = [row[2] for row in fc.pairs[sid]]
+    update(0.005, 3)
+    assert fc.mapping[sid].mae < 1e-6
+    # Every hour of the week is priced with the new fee, weekend included.
+    for hour in range(24 * 7):
+        when = _FC_START + timedelta(hours=hour)
+        assert fc.mapping[sid].apply(60.0, dt_util.as_local(when)) == pytest.approx(
+            price(when, 60.0, 0.005), abs=1e-5
+        )
+    after = [row[2] for row in fc.pairs[sid]]
+    assert [b - a for a, b in zip(before, after, strict=True)] == pytest.approx(
+        [0.005] * len(after)
+    )
+    # The same list again changes nothing.
+    fits = fc.work["mapping_fits"]
+    update(0.005, 3)
+    assert fc.work["mapping_fits"] == fits
+
+
+async def test_fees_that_differ_by_date_leave_older_prices_alone(
+    hass: HomeAssistant, freezer, wattcast
+):
+    """New slots with other fees (a seasonal tariff) are not an edit of the old ones."""
+    entry, fc, sid = await _setup(hass, freezer)
+    cfg = fc.forecast_configs()[sid]
+    start = _FC_START - timedelta(days=4)
+    quarters = [(start + i * _Q, _spot(i)) for i in range(4 * 96)]
+    series = dataclasses.replace(
+        fc.wattcast[sid], known=tuple(SpotPoint(when, spot) for when, spot in quarters)
+    )
+
+    def update(first, last):
+        items = [
+            {
+                "start": _local_iso(when),
+                "end": _local_iso(when + _Q),
+                "buy": _buy(spot) + (0.02 if when >= start + timedelta(days=2) else 0.0),
+            }
+            for when, spot in quarters[96 * first : 96 * last]
+        ]
+        hass.states.async_set("sensor.nordpool", "0.1", {"data_today": items})
+        fc._update_mapping(sid, cfg, series, _NOW)
+
+    fc.pairs[sid], fc.mapping[sid] = [], None
+    for day in range(3):
+        update(day, day + 2)
+    assert [row[2] for row in fc.pairs[sid]] == pytest.approx(
+        [_buy(spot) + (0.02 if i >= 2 * 96 else 0.0) for i, (_, spot) in enumerate(quarters)]
+    )
 
 
 async def test_mapping_seed_with_few_fixture_pairs(hass: HomeAssistant, freezer, wattcast):

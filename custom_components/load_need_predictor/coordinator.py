@@ -29,6 +29,7 @@ from datetime import date as date_cls
 from datetime import datetime, timedelta
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
@@ -42,7 +43,7 @@ from .const import (
     SUBENTRY_TYPE_LOAD,
 )
 from .evaluation import restore_validation
-from .forward import boundary, capture_forward, freeze
+from .forward import ENERGY_BALANCE_TOL, boundary, capture_forward, freeze
 from .models import LoadConfig, load_config_from_data
 from .occupancy import async_count_residents_home, async_guest_equivalents
 from .persistence import (
@@ -77,11 +78,12 @@ from .runtime import LoadNeedPredictorConfigEntry
 from .statistics_source import (
     async_commanded_minutes,
     async_daily_delivered_kwh,
+    async_recorded_level,
     async_runtime_energy,
     async_statistic_change,
     capture_window,
 )
-from .tank_model import TankState, deficit_minutes_from_kwh
+from .tank_model import TankState, capacity_kwh, deficit_minutes_from_kwh
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -98,11 +100,6 @@ _CAPTURE_KEYS = (
     "capture_window_start",
     "capture_window_end",
 )
-
-# The energy balance pairs yesterday's tank snapshot with today's delivery
-# window; they must describe the same span. A capture-time change, a lock wait
-# or recorder lag larger than this falls back to the clean-cycle gate.
-ENERGY_BALANCE_TOL = timedelta(minutes=15)
 
 
 @dataclass
@@ -696,12 +693,30 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         await self.async_refresh()
 
     async def _delivery(self, cfg, start, end):
+        """Heat delivered over a window, from the runtime counter or the energy meter.
+
+        A runtime sensor that keeps no running total never has an answer. The
+        energy meter then takes over, or the load would silently stop learning.
+        """
         self.work["delivery_reads"] += 1
         if cfg.delivered_runtime_entity:
-            return await async_runtime_energy(
+            energy = await async_runtime_energy(
                 self.hass, cfg.delivered_runtime_entity, start, end, cfg.rated_power_kw
             )
+            if energy is not None or not cfg.delivered_energy_entity:
+                return energy
         return await async_daily_delivered_kwh(self.hass, cfg.delivered_energy_entity, start, end)
+
+    async def recorded_deficit(self, subentry_id, cfg, when) -> float | None:
+        """Heat missing from the tank at a past instant, from its recorded charge."""
+        entity_id = er.async_get(self.hass).async_get_entity_id(
+            "sensor", DOMAIN, f"{subentry_id}_tank_soc"
+        )
+        charge = await async_recorded_level(self.hass, entity_id, when)
+        if charge is None:
+            return None
+        capacity = capacity_kwh(cfg.tank_volume_l, cfg.tank_setpoint_c, cfg.tank_cold_in_c)
+        return capacity * (1 - charge / 100)
 
     # ── training-row management ────────────────────────────────────────────────
 
@@ -849,7 +864,13 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
         self.learn(subentry_id, cfg, row, learn_kwh)
 
     def learn(self, subentry_id, cfg, row, learn_kwh):
-        """Apply the existing calibration only to a completed, trusted observation."""
+        """Apply the existing calibration only to a completed, trusted observation.
+
+        A day with guests is scored but teaches nothing. Its allowance is generous
+        on purpose, so that guests never run the tank cold, and nearly always
+        looks like an overestimate. Learning that would lower the forecast for
+        every ordinary day after the visit.
+        """
         valid, clean = row["data_quality"], row["clean_cycle"]
         predicted_minutes = row.get("predicted_minutes")
         if predicted_minutes is not None:
@@ -861,7 +882,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
                 del errors[:-MAX_TRAINING_ROWS]
 
         predicted_kwh = row.get("predicted_kwh")
-        if valid and clean and predicted_kwh:
+        if valid and clean and predicted_kwh and not row.get("guests"):
             # The row's gain is the one the prediction was made with — the
             # learner needs it to converge on the true ratio (see update_gain).
             self.models[subentry_id] = apply_observation(
@@ -902,7 +923,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
     def _maybe_refit(self, subentry_id: str) -> None:
         """Blend in an empirical fit of E_base / E_draw once enough data exists.
 
-        Fits the de-gained, de-guested, de-factored demand on ``people_home``
+        Fits the de-gained, de-factored demand on ``people_home``
         (see ``refit_occupancy_params`` — it must invert the same equation
         ``predict_kwh`` uses, or the fit is biased and the gain double-applies)
         over the valid, *clean*, occupancy-labelled rows (a legacy row without
@@ -917,6 +938,7 @@ class LoadNeedPredictorCoordinator(DataUpdateCoordinator[dict[str, LoadResult]])
             for r in self.training.get(subentry_id, [])
             if r.get("data_quality")
             and r.get("clean_cycle", True)
+            and not r.get("guests")  # see ``learn``
             and _learning_kwh(r) is not None
             and r.get("people_home") is not None
         ]

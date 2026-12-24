@@ -133,10 +133,15 @@ Two things then adjust these numbers over time:
 - **Refit** — once ≥14 clean days are logged (including at least one day with
   nobody home and one with two or more residents), `E_base` and
   `E_draw_per_person` are re-fit from *your own* history of delivered energy vs
-  `people_home` — with each day's gain, guest bonus and empty-house scaling
-  taken back out first, so the refit and the gain never count the same thing
-  twice — and blended toward the seeds by sample count. So "+44 min per person"
-  is only the starting point; it becomes whatever your household's data says.
+  `people_home` — with each day's gain and empty-house scaling taken back out
+  first, so the refit and the gain never count the same thing twice — and
+  blended toward the seeds by sample count. So "+44 min per person" is only the
+  starting point; it becomes whatever your household's data says.
+
+Days with guests are measured and scored but change neither of the two. Their
+allowance is generous on purpose, so they nearly always look like an
+overestimate, and learning from them would lower the forecast for the ordinary
+days after the visit.
 
 > Residents look at the **trailing 24 h** (history); guests look at the **next
 > 24 h** (calendar). The **pushed** target — and the row logged for training — is
@@ -589,6 +594,9 @@ quality warnings. Persistent failures also appear under **Settings → System �
 Repairs** after 15 minutes of continuous failure. Recovery or correcting the configuration
 clears the corresponding issue. Optional fields left empty create no issue.
 
+A separate repair appears when the daily energy readings themselves stop for
+about two days, even if every sensor looks healthy.
+
 Each anchor cycle also stores the inputs needed to test a deduction offline:
 model-attributable litres per time-of-day bucket, cycle hours, cold K·h, the
 parameters in force, and per-appliance run starts and litres per bucket. The
@@ -667,7 +675,8 @@ Copy `custom_components/load_need_predictor` into your Home Assistant
 
 1. **Add the hub** and (optionally) adjust the predict/capture times.
 2. **Add a load** and follow the wizard: the Load Scheduler target `number` to
-   drive, the delivered-energy sensor, the load's rated power, the people and
+   drive, the delivered-energy sensor (a meter that only counts up, state class
+   `total` or `total_increasing`), the load's rated power, the people and
    guests-calendar entities, optional log-only context sensors, the minute clamp
    (it must contain at least one whole 15-minute step, e.g. 45 — min = max = 40
    is rejected), and — to enable catch-up after skipped days — the load's
@@ -735,8 +744,20 @@ The hub checks every five minutes for missed daily work. A failed scheduled push
 gets up to three retries after 5, 15 and 30 minutes. Recovery checks the linked
 target and its value again before pushing, preserving manual changes. A
 configured cumulative runtime counter takes precedence for delivery statistics.
-Use a duration sensor with recorder change statistics convertible to hours.
-Optional temperatures used only for logging appear in diagnostics.
+It must be a duration sensor that only counts up. A rolling value such as
+"runtime in the last 24 h" has no running total, so the form rejects it, and an
+existing one is replaced by the energy meter. Optional temperatures used only
+for logging appear in diagnostics.
+
+A day without a reading isn't lost. The recorder keeps hourly statistics for
+good, so each missed day is read and learned from once readings return, oldest
+first and up to 30 days back (7 days if your predict time isn't on the full
+hour). A restart during the day doesn't matter either: only its two ends count.
+If Home Assistant was off when a day ended, or the tank reading wasn't reliable
+at that moment, the day is left out rather than guessed.
+
+When you edit the fees behind your price sensor and it re-prices the days it has
+already listed, the price forecast follows within about an hour.
 
 ### Comparing predictions
 

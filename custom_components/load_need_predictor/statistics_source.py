@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from functools import partial
 
 from homeassistant.core import HomeAssistant, State
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
 _LOGGER = logging.getLogger(__name__)
@@ -41,6 +42,11 @@ def _is_on(value: str) -> bool:
 # The recorder compiles a 5-min short-term stat a few seconds *after* its period
 # ends; ending the window this far back guarantees the last bucket exists.
 _COMPILE_LAG = timedelta(minutes=1)
+
+_TOTALS = frozenset({"total", "total_increasing"})
+
+# How far from an instant a recorded level may be and still stand for it.
+_LEVEL_TOL = timedelta(minutes=15)
 
 
 def capture_window(now: datetime) -> tuple[datetime, datetime]:
@@ -68,6 +74,42 @@ def capture_window(now: datetime) -> tuple[datetime, datetime]:
     return start, end
 
 
+def _finite(value) -> float | None:
+    """A finite float, or ``None`` (bools, text and NaN/inf are not readings)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def is_running_total(hass: HomeAssistant, entity_id: str) -> bool | None:
+    """Whether the recorder keeps a running total for a sensor (``None``: can't tell).
+
+    Only ``total``/``total_increasing`` sensors have one, and a daily reading is
+    the difference between two totals. A rolling value ("runtime in the last
+    24 h") looks like a meter but can never be read that way.
+    """
+    state = hass.states.get(entity_id)
+    if state is None or state.state in ("unknown", "unavailable"):
+        # A loading or offline sensor may not carry its attributes yet.
+        entry = er.async_get(hass).async_get(entity_id)
+        state_class = (entry.capabilities or {}).get("state_class") if entry else None
+        return None if state_class is None else state_class in _TOTALS
+    return state.attributes.get("state_class") in _TOTALS
+
+
+def to_minute(when: datetime) -> datetime:
+    """The nearest whole minute.
+
+    Core treats a window as starting on the hour from ``.minute`` alone, then
+    rounds it *up*: a job that fires at 14:00:00.08 would be read from 15:00.
+    """
+    return (when + timedelta(seconds=30)).replace(second=0, microsecond=0)
+
+
 async def async_statistic_change(
     hass: HomeAssistant,
     entity_id: str,
@@ -84,6 +126,7 @@ async def async_statistic_change(
     unit per unit class (``{"energy": "kWh"}`` normalises a Wh meter); ``None``
     keeps the sensor's native unit.
     """
+    start, end = to_minute(start), to_minute(end)
     if not entity_id or end <= start:
         return None
     try:
@@ -105,14 +148,7 @@ async def async_statistic_change(
     except Exception:  # noqa: BLE001 - a recorder/DB failure degrades to "unknown"
         _LOGGER.warning("Reading the %s statistic failed", entity_id, exc_info=True)
         return None
-    change = (stat or {}).get("change")
-    if change is None or isinstance(change, bool):
-        return None
-    try:
-        value = float(change)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return value if math.isfinite(value) else None
+    return _finite((stat or {}).get("change"))
 
 
 async def async_daily_delivered_kwh(
@@ -124,6 +160,48 @@ async def async_daily_delivered_kwh(
     days. Normalise to kWh whatever the meter's own energy unit.
     """
     return await async_statistic_change(hass, entity_id, start, end, {"energy": "kWh"})
+
+
+async def async_recorded_level(
+    hass: HomeAssistant, entity_id: str | None, when: datetime
+) -> float | None:
+    """What a calibrated level sensor showed at ``when``, or ``None``.
+
+    Needs a state that was really written around that time. The value from before
+    the window is no substitute: after an outage it can be many hours old.
+    """
+    if not entity_id:
+        return None
+    try:
+        from homeassistant.components.recorder import get_instance
+        from homeassistant.components.recorder.history import get_significant_states
+    except ImportError:  # recorder not installed at all
+        return None
+
+    try:
+        history = await get_instance(hass).async_add_executor_job(
+            partial(
+                get_significant_states,
+                hass,
+                when - _LEVEL_TOL,
+                when + _LEVEL_TOL,
+                [entity_id],
+                include_start_time_state=False,
+                significant_changes_only=False,
+            )
+        )
+    except KeyError:  # recorder not set up in this instance
+        _LOGGER.debug("Recorder not available; cannot read %s", entity_id)
+        return None
+    except Exception:  # noqa: BLE001 - a recorder/DB failure degrades to "unknown"
+        _LOGGER.warning("Reading the %s history failed", entity_id, exc_info=True)
+        return None
+    levels = [
+        (abs(state.last_updated - when), level)
+        for state in history.get(entity_id, [])
+        if (level := _finite(state.state)) is not None and state.attributes.get("calibrated")
+    ]
+    return min(levels)[1] if levels else None
 
 
 def _on_minutes(states: list[State], start: datetime, end: datetime) -> float:

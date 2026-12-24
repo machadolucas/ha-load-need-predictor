@@ -304,6 +304,22 @@ def test_fit_constant_spot_falls_back_to_seed_slope():
     assert m.apply(50.0, start) == pytest.approx(0.15, abs=1e-9)
 
 
+def test_repriced_by_hour():
+    def every_hour(step):
+        # Two days of quarters, as the overlap of two price lists.
+        return [(hour, step(hour)) for hour in range(24)] * 8
+
+    day_fee = sf.repriced_by_hour(every_hour(lambda h: 0.004 if 7 <= h < 22 else 0.0))
+    assert day_fee[12] == pytest.approx(0.004) and day_fee[3] == 0.0
+    # An unchanged list, rounding, and nothing to compare.
+    assert sf.repriced_by_hour(every_hour(lambda h: 0.0)) == {}
+    assert sf.repriced_by_hour(every_hour(lambda h: 1e-6 * h)) == {}
+    assert sf.repriced_by_hour([]) == {}
+    # A corrected slot doesn't move its hour, nor do a few odd hours the rest.
+    assert sf.repriced_by_hour([*every_hour(lambda h: 0.0), (5, 0.2)]) == {}
+    assert sf.repriced_by_hour([(hour, 0.05) for hour in range(6)]) == {}
+
+
 def test_fit_single_pair_buckets_are_shrunk_not_memorised():
     # 24 hourly pairs = one per bucket (day 1 of an hourly series). Constant
     # spot pins the slope to the seed, so the offsets carry only the noise

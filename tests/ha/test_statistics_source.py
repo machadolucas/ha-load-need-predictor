@@ -22,7 +22,7 @@ _GET_INSTANCE = "homeassistant.components.recorder.get_instance"
 
 
 def _window():
-    end = dt_util.now()
+    end = dt_util.now().replace(second=0, microsecond=0)
     return end - timedelta(hours=24), end
 
 

@@ -8,6 +8,7 @@ import pytest
 from homeassistant.config_entries import SOURCE_USER, ConfigSubentryData
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
+from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.load_need_predictor.const import (
@@ -15,6 +16,7 @@ from custom_components.load_need_predictor.const import (
     SUBENTRY_TYPE_LOAD,
     SUBENTRY_TYPE_PRICE_FORECAST,
 )
+from custom_components.load_need_predictor.statistics_source import is_running_total
 
 
 async def test_hub_user_flow_creates_entry(hass: HomeAssistant) -> None:
@@ -141,6 +143,43 @@ async def test_load_subentry_heating_detector_needs_switch(hass: HomeAssistant) 
     )
     assert result["type"] == FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize(
+    ("field", "unit", "error"),
+    [
+        ("delivered_energy_entity", "kWh", "energy_not_total"),
+        ("delivered_runtime_entity", "h", "runtime_not_total"),
+    ],
+)
+async def test_load_meters_need_a_running_total(hass: HomeAssistant, field, unit, error) -> None:
+    """A rolling "last 24 h" sensor was accepted once, and learning stopped unnoticed."""
+    _, result = await _start_load_flow(hass)
+    good = {"unit_of_measurement": unit, "state_class": "total_increasing"}
+    hass.states.async_set("sensor.rolling", "4", {**good, "state_class": "measurement"})
+    hass.states.async_set("sensor.meter", "4", good)
+    data = {"name": "LVV", "delivered_energy_entity": "sensor.unknown_yet"}
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], {**data, field: "sensor.rolling"}
+    )
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {field: error}
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], {**data, field: "sensor.meter"}
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+
+
+async def test_load_meter_type_is_read_from_the_registry_while_offline(hass: HomeAssistant) -> None:
+    registry = er.async_get(hass)
+    rolling = registry.async_get_or_create(
+        "sensor", "test", "rolling", capabilities={"state_class": "measurement"}
+    )
+    hass.states.async_set(rolling.entity_id, "unavailable")
+    assert is_running_total(hass, rolling.entity_id) is False
+    registry.async_update_entity(rolling.entity_id, capabilities={"state_class": "total"})
+    assert is_running_total(hass, rolling.entity_id) is True
+    assert is_running_total(hass, "sensor.never_seen") is None
 
 
 def test_load_error_strings_exist() -> None:

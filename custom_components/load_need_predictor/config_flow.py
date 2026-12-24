@@ -19,7 +19,7 @@ from homeassistant.config_entries import (
     ConfigSubentryFlow,
     SubentryFlowResult,
 )
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
 from .const import (
@@ -85,6 +85,7 @@ from .const import (
     WATTCAST_ZONES,
 )
 from .reserve import ReservePreferences
+from .statistics_source import is_running_total
 
 _SENSOR = selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
 _TEMP_SENSOR = selector.EntitySelector(
@@ -375,6 +376,21 @@ def _validate_load(data: dict) -> dict[str, str]:
     return errors
 
 
+def _validate_meters(hass: HomeAssistant, data: dict) -> dict[str, str]:
+    """Field errors for meters without the running total that daily readings need.
+
+    A sensor that can't be judged yet (its integration isn't loaded) is accepted.
+    """
+    return {
+        key: error
+        for key, error in (
+            (CONF_DELIVERED_ENERGY_ENTITY, "energy_not_total"),
+            (CONF_DELIVERED_RUNTIME_ENTITY, "runtime_not_total"),
+        )
+        if data.get(key) and is_running_total(hass, data[key]) is False
+    }
+
+
 class LoadNeedPredictorConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle the hub config flow."""
 
@@ -440,7 +456,7 @@ class LoadSubentryFlowHandler(ConfigSubentryFlow):
         errors: dict[str, str] = {}
         if user_input is not None:
             data = _clean(user_input)
-            errors = _validate_load(data)
+            errors = {**_validate_load(data), **_validate_meters(self.hass, data)}
             if not errors:
                 if self._is_new:
                     return self.async_create_entry(title=data[CONF_NAME], data=data)

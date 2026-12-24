@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from homeassistant.config_entries import ConfigSubentryData
@@ -24,7 +25,9 @@ from custom_components.load_need_predictor.source_health import (
 
 
 def _entry(hass, **sources):
-    hass.states.async_set("sensor.energy", "100", {"unit_of_measurement": "kWh"})
+    hass.states.async_set(
+        "sensor.energy", "100", {"unit_of_measurement": "kWh", "state_class": "total_increasing"}
+    )
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={},
@@ -125,7 +128,9 @@ async def test_counter_unit_health_matches_tracker_aliases(hass: HomeAssistant):
     cfg = load_config_from_data(
         {"delivered_energy_entity": "sensor.energy", "water_total_entity": "sensor.water"}
     )
-    hass.states.async_set("sensor.energy", "10", {"unit_of_measurement": "Wh"})
+    hass.states.async_set(
+        "sensor.energy", "10", {"unit_of_measurement": "Wh", "state_class": "total"}
+    )
     hass.states.async_set("sensor.water", "100", {"unit_of_measurement": "litres"})
     assert source_health_warnings(hass, cfg) == []
     hass.states.async_set("sensor.water", "100", {"unit_of_measurement": "bananas"})
@@ -238,3 +243,62 @@ async def test_supply_temperature_is_advisory_only(hass):
     assert not _issues(hass)
     cfg = load_config_from_data({"supply_temp_entity": "sensor.optional_temperature"})
     assert "diagnostic only" in source_health_warnings(hass, cfg)[0]
+
+
+async def test_sources_without_a_running_total_are_reported(hass: HomeAssistant):
+    """A rolling sensor looks like a meter but has no daily reading to give."""
+    cfg = load_config_from_data(
+        {"delivered_energy_entity": "sensor.energy", "delivered_runtime_entity": "sensor.last_24h"}
+    )
+    rolling = {"unit_of_measurement": "h", "state_class": "measurement"}
+    hass.states.async_set("sensor.last_24h", "4", rolling)
+    hass.states.async_set("sensor.energy", "10", {"unit_of_measurement": "kWh"})
+    warnings = source_health_warnings(hass, cfg)
+    assert warnings == [
+        "Configured source sensor.energy: no running total to take daily readings from",
+        "Configured source sensor.last_24h: no running total, so the energy meter is used instead",
+    ]
+    for entity_id, unit in (("sensor.last_24h", "h"), ("sensor.energy", "kWh")):
+        hass.states.async_set(
+            entity_id, "10", {"unit_of_measurement": unit, "state_class": "total_increasing"}
+        )
+    assert source_health_warnings(hass, cfg) == []
+
+
+async def test_missing_daily_readings_raise_a_repair(hass: HomeAssistant):
+    entry = _entry(hass)
+    sid = next(iter(entry.subentries))
+    now = dt_util.utcnow()
+    issued = now - timedelta(days=2, hours=3)
+    row = {"date": "2026-01-01", "forward": True, "issued_at": issued.isoformat()}
+    following = {
+        "date": "2026-01-02",
+        "forward": True,
+        "issued_at": (issued + timedelta(days=1)).isoformat(),
+    }
+    load = SimpleNamespace(
+        training={sid: [row, following]}, jobs={sid: {"capture_attempt": now.isoformat()}}
+    )
+    entry.runtime_data = SimpleNamespace(load=load)
+    monitor = SourceHealthMonitor(hass, entry)
+    issue = (DOMAIN, f"daily_reading_missing_{entry.entry_id}_{sid}")
+    issues = ir.async_get(hass).issues
+
+    monitor._check(now)
+    assert issues[issue].translation_key == "daily_reading_missing"
+    assert issues[issue].translation_placeholders == {
+        "load": "Tank",
+        "source": "sensor.energy",
+        "since": dt_util.as_local(issued).strftime("%Y-%m-%d %H:%M"),
+    }
+    row["actual_kwh"] = 7.0
+    monitor._check(now)
+    assert issue not in issues
+
+    row["actual_kwh"] = None
+    monitor._check(now)
+    assert issue in issues
+    async_delete_stale_source_issues(hass)
+    assert issue in issues  # the load still exists
+    async_delete_stale_source_issues(hass, exclude_entry_id=entry.entry_id)
+    assert issue not in issues

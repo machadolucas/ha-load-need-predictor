@@ -86,7 +86,7 @@ are otherwise independent. The `ConfigSubentry` API is relatively new; the
 | `spot_forecast.py` | **Pure** Wattcast parse + compact cache (`WattcastSeries`), spot→retail mapping (`fit_retail_mapping`), local intraday shape, DST-safe 15-min `build_slots`, per-hour scoring + `select_primary` | no |
 | `tank_model.py` | **Pure** tank state-of-charge: energy-deficit integration (`apply_tick`), 100 %-anchor + joint NLMS calibration of the hot-fraction profile / base standby / cold-standby slope, no-trip cut-off floor + learning, hot-flow cap, meter-misread/fallback guards, boost gating (`should_boost`), liters/showers helpers | no |
 | `models.py` | Subentry config → frozen `LoadConfig` / `PriceForecastConfig`; `LoadConfig.tank_tracking_enabled` is the one "is the tank live?" predicate | no |
-| `statistics_source.py` | Load delivery from the recorder (`change` over an arbitrary window via the singular `statistic_during_period`, kWh-normalised) + commanded switch on-time over a window (`async_commanded_minutes`, for deficit carryover); every helper returns `None` on a recorder error, never raises | yes |
+| `statistics_source.py` | Load delivery from the recorder (`change` over an arbitrary window via the singular `statistic_during_period`, kWh-normalised) + commanded switch on-time over a window (`async_commanded_minutes`, for deficit carryover) + a past sensor level (`async_recorded_level`); every helper returns `None` on a recorder error, never raises | yes |
 | `forecast_source.py` | Wind series + daily temp forecast + LTS fit rows / realised price (daily + hourly); the Wattcast HTTP fetch (never raises → `WattcastFetch`); real-price slot/pair helpers | yes |
 | `occupancy.py` | Duration-based occupancy: residents home ≥12 h over the trailing 24 h (from history) + guests weighted by visit length (next-24 h calendar); instantaneous fallbacks | yes |
 | `persistence.py` | `Store` (load: model+training+eval; forecast uses a `.forecast` file) | yes |
@@ -96,7 +96,7 @@ are otherwise independent. The `ConfigSubentry` API is relatively new; the
 | `forecast_coordinator.py` | Price-forecast coordinator: 5-min due-check tick → hourly Wattcast fetch (persisted cache, backoff, repair issue) → mapping refit → build slots → per-source snapshot; daily local refit; nightly per-source scoring; `ForecastResult` | yes |
 | `tank_observation.py` | **Pure** shadow observer (never a control input): shower events + comfort feedback, appliance run logs, per-anchor-cycle residuals and refit features (`features`: hot litres per daypart, hours, cold K·h, params in force, per-appliance run starts/litres), and the held-out evaluators (`evaluate_observations`, `evaluate_appliance_exploration`, `evaluate_appliance_refit`). Evaluations use only ≥ 4 h cycles with water (`_eligible_cycles`). `tools/evaluate_tank_observations.py` loads it by path | no |
 | `tank_tracker.py` | 60 s-tick coordinator: reads counters/switch/detector states, drives `tank_model.apply_tick`, publishes per-load `TankResult`, fires the low-charge boost | yes |
-| `source_health.py` | Per-source health checks + `source_unhealthy_*` Repairs (15-min grace) + registry-rename follow. Appliance sources: plain `unavailable` = **powered off** (cloud appliances like LG ThinQ go offline when off), never a Repair; a `restored` state (integration not loaded) still is. The tracker keeps an appliance that went offline *mid-run* unknown until it reports again | yes |
+| `source_health.py` | Per-source health checks + `source_unhealthy_*` Repairs (15-min grace) + the `daily_reading_missing_*` Repair + registry-rename follow. Appliance sources: plain `unavailable` = **powered off** (cloud appliances like LG ThinQ go offline when off), never a Repair; a `restored` state (integration not loaded) still is. The tracker keeps an appliance that went offline *mid-run* unknown until it reports again | yes |
 | `runtime.py` | `RuntimeData` (both coordinators) + the `ConfigEntry` type alias | yes |
 | `config_flow.py` | Hub flow + `load` and `price_forecast` subentry wizards | yes |
 | `entity.py` | `PredictorEntity` (load) + `ForecastEntity` bases | yes |
@@ -167,6 +167,11 @@ are otherwise independent. The `ConfigSubentry` API is relatively new; the
   groups hold one pair each (day 1 of an hourly series) can't separate noise from
   signal, so it is shrunk with the full `SHRINK_LAMBDA` (not treated as noise-free). Validated 2026-09-24 on the author's contract: recovers ×1.255 VAT +
   4.70 c night (22–07) / 6.77 c day (07–22) with ~1e-6 residual from 2 days of pairs.
+  **An edit of the fees** (`repriced_by_hour`) shows in slots that were already known:
+  same start, same spot, another price. The older pairs then move by the same step per
+  hour, instead of blending two tariffs for two weeks. Don't infer a change from new
+  slots being off the mapping: seasonal tariffs, public holidays and contracts that
+  floor negative spot all look like that, and the step would corrupt good pairs.
 - **Local fallback:** features `[temp, wind, cold_hinge, wind×cold_hinge]`,
   `cold_hinge = max(0,−temp)`; wind in **GW** (sensor series GW, state/LTS MW —
   normalise). Fit daily on LTS; seed formula until enough history. Daily price ×
@@ -216,7 +221,8 @@ are otherwise independent. The `ConfigSubentry` API is relatively new; the
   `predict_kwh`'s own equation: `y = kwh/row_gain − guest_bonus·guests`, and
   `÷ empty_house_factor` for `p == 0` rows, then OLS `y ~ p` — fitting raw
   actuals biased `E_base`/`E_draw` and made the gain double-apply. Rows must be
-  `data_quality` **and** `clean_cycle` (missing key = legacy = clean); the
+  `data_quality` **and** `clean_cycle` (missing key = legacy = clean) and
+  without guests; the
   target is `demand_kwh` when the row has one. Needs ≥ `MIN_REFIT_SAMPLES` rows
   incl. ≥1 zero-person **and** ≥1 multi-person (`p ≥ 2`) day, else `None`.
 - **Safety floor** (`min_minutes`, default 40 ≈ 2 kWh) always wins: even a
@@ -252,9 +258,37 @@ are otherwise independent. The `ConfigSubentry` API is relatively new; the
 - **Forward comparison** in `forward.py` freezes the first scheduled prediction
   per local date. Subsequent requests update the published plan and `replan`.
   Nightly capture matures consecutive prediction boundaries with recorder data
-  up to the last compiled five-minute interval. A missed date, a shifted
-  schedule or an interrupted trusted tank generation excludes the window.
-  The old trailing capture window remains for migration and untagged rows.
+  up to the last compiled five-minute interval. It scores every finished day that
+  has no reading yet, **oldest first** (the gain is order-sensitive), up to
+  `RECOVERY` (30 days) back, or `DETAILED_HISTORY` (7 days) for a day that isn't
+  on whole hours: its part hours exist only in the purged five-minute statistics.
+  A missed date, a shifted schedule or a changed rated power/tracking setting
+  excludes the window. The next scheduled prediction is the proof that HA was
+  running when the day ended; without it the recorder shows an outage as a
+  flat meter, and 2 kWh once passed for a 7 kWh day in review. The old trailing
+  capture window remains for migration and untagged rows; a v0.17 row left open
+  by an upgrade is filled in once (`_evening_day`, removable later).
+- **Only the two ends of a day matter** (v0.18.1). `boundary` notes a tank
+  reading only while the tracker trusts it, so a restart or dropout *between*
+  two noted readings is irrelevant. v0.18.0 rejected a day when `generation`
+  changed within it, which cost two of its first three days. The
+  counter/recorder cross-check stays. Don't fill a missing end from the recorded
+  `tank_soc`: `boundary` is empty when the tracker did *not* trust its ledger,
+  the sensor shows that same ledger, and it is the display curve rather than the
+  control ledger. Only the v0.17 row does so, held to that version's standard
+  (calibrated, written within 15 min). `generation` still gates `track_losses`.
+- **Statistics windows are read to the whole minute** (`_to_minute`). Core looks
+  only at `.minute` to decide whether a window starts on the hour and then
+  rounds *up*, so a job firing at 14:00:00.08 silently lost its first hour.
+- **Daily readings need a running total** (`is_running_total`). A
+  `measurement` sensor has no `change`, so a "last 24 h" runtime sensor stopped
+  the daily learning unnoticed for five days (2026-12). The form rejects it, `_delivery` falls
+  back to the energy meter, and `overdue_since` raises the
+  `daily_reading_missing` Repair about two days after the last reading.
+- **Guest days are scored but teach nothing**: neither the gain nor the refit.
+  The allowance is deliberately generous, so they read as overestimates. Now that
+  the tank balance makes every day "clean", five guest days in a row would
+  take ~15 % off the ordinary forecast.
 - **Energy balance** uses the cumulative energy and raw deficit sampled on the
   same two tracker ticks. Cross-check metered delivery against recorder and
   rated power before gating on balanced demand. Plain loads retain the

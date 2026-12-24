@@ -1,4 +1,4 @@
-"""Health of configured tank sources, without changing the control model.
+"""Health of configured sources and daily readings, without changing the control model.
 
 Repairs name the configured source rather than guessing replacement entities.
 Only an entity-registry rename event proves that two IDs belong to the same
@@ -25,11 +25,15 @@ from homeassistant.util.unit_conversion import (
 )
 
 from .const import DOMAIN, SUBENTRY_TYPE_LOAD
+from .forward import overdue_since
 from .models import LoadConfig, load_config_from_data
+from .recovery import instant
 from .runtime import LoadNeedPredictorConfigEntry
+from .statistics_source import is_running_total
 
 SOURCE_ISSUE_GRACE = timedelta(minutes=15)
 _ISSUE_PREFIX = "source_unhealthy_"
+_READING_PREFIX = "daily_reading_missing_"
 _ACTIVE = frozenset(
     {
         "on",
@@ -161,6 +165,10 @@ def _problem(hass: HomeAssistant, source: _Source) -> str | None:
         return "runtime unit is missing or unsupported"
     if source.kind == "energy" and unit not in EnergyConverter.VALID_UNITS:
         return "energy unit is missing or unsupported"
+    if source.kind == "energy" and not is_running_total(hass, source.entity_id):
+        return "no running total to take daily readings from"
+    if source.kind == "duration" and not is_running_total(hass, source.entity_id):
+        return "no running total, so the energy meter is used instead"
     if source.kind == "volume":
         # Match the tracker aliases so diagnostics cannot reject a usable source.
         if unit in {"l", "liter", "liters", "Liter", "litre", "litres"}:
@@ -190,21 +198,31 @@ def _issue_id(entry_id: str, sid: str, source: _Source) -> str:
     return f"{_ISSUE_PREFIX}{entry_id}_{sid}_{identity}"
 
 
+def _reading_issue_id(entry_id: str, sid: str) -> str:
+    return f"{_READING_PREFIX}{entry_id}_{sid}"
+
+
 @callback
 def async_delete_stale_source_issues(
     hass: HomeAssistant, *, exclude_entry_id: str | None = None
 ) -> None:
     """Drop issues for removed/reconfigured sources, subentries, or hubs."""
-    keep = {
-        _issue_id(entry.entry_id, sid, source)
-        for entry in hass.config_entries.async_entries(DOMAIN)
-        if entry.entry_id != exclude_entry_id
-        for sid, subentry in entry.subentries.items()
-        if subentry.subentry_type == SUBENTRY_TYPE_LOAD
-        for source in _sources(load_config_from_data(dict(subentry.data)))
-    }
+    keep = set()
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.entry_id == exclude_entry_id:
+            continue
+        for sid, subentry in entry.subentries.items():
+            if subentry.subentry_type != SUBENTRY_TYPE_LOAD:
+                continue
+            keep.add(_reading_issue_id(entry.entry_id, sid))
+            for source in _sources(load_config_from_data(dict(subentry.data))):
+                keep.add(_issue_id(entry.entry_id, sid, source))
     for domain, issue_id in list(ir.async_get(hass).issues):
-        if domain == DOMAIN and issue_id.startswith(_ISSUE_PREFIX) and issue_id not in keep:
+        if (
+            domain == DOMAIN
+            and issue_id.startswith((_ISSUE_PREFIX, _READING_PREFIX))
+            and issue_id not in keep
+        ):
             ir.async_delete_issue(hass, DOMAIN, issue_id)
 
 
@@ -241,6 +259,7 @@ class SourceHealthMonitor:
             if subentry.subentry_type != SUBENTRY_TYPE_LOAD:
                 continue
             cfg = load_config_from_data(dict(subentry.data))
+            self._check_readings(sid, subentry.title, cfg, now)
             for source in _sources(cfg):
                 issue_id = _issue_id(self.entry.entry_id, sid, source)
                 current.add(issue_id)
@@ -270,6 +289,37 @@ class SourceHealthMonitor:
             key: value for key, value in self._failing_since.items() if key in current
         }
         async_delete_stale_source_issues(self.hass)
+
+    @callback
+    def _check_readings(self, sid: str, title: str, cfg: LoadConfig, now: datetime) -> None:
+        """Say so when the daily readings stop: every source can look healthy then."""
+        # An entry that isn't set up has no runtime data (and no readings to miss).
+        runtime = getattr(self.entry, "runtime_data", None)
+        since = None
+        if runtime is not None:
+            since = overdue_since(
+                runtime.load.training.get(sid, []),
+                now,
+                instant(runtime.load.jobs.get(sid, {}).get("capture_attempt")),
+            )
+        issue_id = _reading_issue_id(self.entry.entry_id, sid)
+        if since is None:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            is_persistent=True,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="daily_reading_missing",
+            translation_placeholders={
+                "load": title,
+                "source": cfg.delivered_energy_entity or cfg.delivered_runtime_entity or "",
+                "since": dt_util.as_local(since).strftime("%Y-%m-%d %H:%M"),
+            },
+        )
 
     @callback
     def _registry_updated(self, event) -> None:

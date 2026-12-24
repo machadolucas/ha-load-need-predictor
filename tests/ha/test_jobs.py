@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+import json
+from dataclasses import replace
+from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_mock_service
 
 from custom_components.load_need_predictor.const import DOMAIN, SUBENTRY_TYPE_LOAD
+from custom_components.load_need_predictor.forward import overdue_since
 from custom_components.load_need_predictor.jobs import PredictorJobs, _parse_time
 
 _STATS = "custom_components.load_need_predictor.coordinator.async_daily_delivered_kwh"
+_RUNTIME = "custom_components.load_need_predictor.coordinator.async_runtime_energy"
+_LEVEL = "custom_components.load_need_predictor.coordinator.async_recorded_level"
 
 _LOAD_DATA = {
     "name": "LVV",
@@ -373,6 +380,8 @@ async def test_forward_tank_balance_and_quality(hass, freezer):
     cfg = replace(cfg, heating_active_entity="binary_sensor.element")
     with patch.object(load, "load_configs", return_value={sid: cfg}):
         for day, (counter, deficit, generation) in enumerate(
+            # "b": the tracker restarted within the third day. Both ends of that day
+            # were still trusted readings, so it counts like any other.
             [(100, 16, "a"), (121, 3, "a"), (121, 11, "a"), (127, 12, "b"), (133, 11, "b")]
         ):
             now = dt_util.utcnow().isoformat()
@@ -398,8 +407,10 @@ async def test_forward_tank_balance_and_quality(hass, freezer):
         rows = load.training[sid]
         assert rows[0]["demand_kwh"] == 8 and rows[1]["demand_kwh"] == 8
         assert rows[0]["candidates"]["hourly"] == 8
-        assert rows[2]["excluded"] == rows[3]["excluded"] == "untrusted_balance"
-        assert load.models[sid].sample_count == 2
+        assert rows[2]["demand_kwh"] == 7 and "excluded" not in rows[2]
+        # The recorder says 9 kWh, the tracker's own counter 6: believe neither.
+        assert rows[3]["excluded"] == "untrusted_balance"
+        assert load.models[sid].sample_count == 3
 
 
 async def test_forward_capture_across_dst(hass, freezer):
@@ -420,3 +431,284 @@ async def test_forward_capture_across_dst(hass, freezer):
                 await load.async_capture_and_log()
             start, end = read.call_args.args[-2:]
             assert end - start == timedelta(hours=hours)
+
+
+# ── days without a reading are filled in later ───────────────────────────────
+
+
+async def test_rolling_runtime_sensor_falls_back_to_the_energy_meter(hass):
+    """A "runtime in the last 24 h" sensor has no running total to read."""
+    _, load = await _setup(hass)
+    cfg = replace(
+        next(iter(load.load_configs().values())), delivered_runtime_entity="sensor.last_24h"
+    )
+    start, end = dt_util.utcnow() - timedelta(days=1), dt_util.utcnow()
+    with patch(_RUNTIME, return_value=None), patch(_STATS, return_value=6.5) as meter:
+        assert await load._delivery(cfg, start, end) == 6.5
+        meter.assert_awaited_once_with(hass, "sensor.lvv_energy", start, end)
+    with patch(_RUNTIME, return_value=7.0), patch(_STATS) as meter:
+        assert await load._delivery(cfg, start, end) == 7.0
+        meter.assert_not_called()
+
+
+def _track_tank(load):
+    """The mocked load with its tank tracked, as ``load_configs`` returns it."""
+    sid, cfg = next(iter(load.load_configs().items()))
+    return sid, replace(cfg, heating_active_entity="binary_sensor.element")
+
+
+async def test_missed_days_are_learned_afterwards(hass, freezer):
+    """A real stall: five days without a reading, restarts and guests included."""
+    saved = json.loads((Path(__file__).parents[1] / "fixtures/missed_days.json").read_text())
+    freezer.move_to("2026-01-19T22:30:00Z")
+    _, load = await _setup(hass, with_target=False)
+    sid, cfg = _track_tank(load)
+    load.training[sid] = saved["training"]
+    load.models[sid] = replace(
+        load.model_for(sid), gain=saved["gain"], sample_count=saved["sample_count"]
+    )
+
+    async def delivered(_hass, _entity, start, _end):
+        return saved["delivered"][start.replace(microsecond=0).isoformat()]
+
+    async def charge(_hass, _entity, when):
+        return saved["charge"][when.isoformat()]
+
+    with (
+        patch.object(load, "load_configs", return_value={sid: cfg}),
+        patch(_STATS, side_effect=delivered) as read,
+        patch(_LEVEL, side_effect=charge),
+    ):
+        await load.async_capture_and_log()
+        await load.async_capture_and_log()
+    rows = {row["date"]: row for row in load.training[sid]}
+    for date, demand in saved["expected_demand"].items():
+        assert rows[date]["demand_kwh"] == pytest.approx(demand, abs=0.001), date
+        assert rows[date]["data_quality"] and rows[date]["clean_cycle"], date
+    assert rows["2026-01-19"]["actual_kwh"] is None  # that day is not over yet
+    assert read.await_count == 4  # each day is read, and learned from, once
+    # Three ordinary days count. The guest day is scored but teaches nothing.
+    assert load.models[sid].sample_count == 132
+    assert load.models[sid].gain == pytest.approx(1.1974, abs=0.0001)
+    assert rows["2026-01-17"]["abs_error_minutes"] is not None
+
+
+async def test_guest_days_do_not_teach_the_everyday_forecast(hass):
+    _, load = await _setup(hass)
+    sid, cfg = next(iter(load.load_configs().items()))
+    before = load.model_for(sid)
+    row = {"data_quality": True, "clean_cycle": True, "predicted_kwh": 14.0, "gain": 1.0}
+    load.learn(sid, cfg, {**row, "guests": 2.0}, 9.0)
+    assert load.models[sid] == before
+    load.learn(sid, cfg, {**row, "guests": 0.0}, 9.0)
+    assert load.models[sid].gain < before.gain
+
+
+def _forward_rows(start: datetime, days: int, **changes) -> list[dict]:
+    """``days`` scheduled predictions in a row, each with a trusted tank reading."""
+    rows = []
+    for day in range(days):
+        at = start + timedelta(days=day)
+        rows.append(
+            {
+                "date": at.date().isoformat(),
+                "people_home": 2,
+                "guests": 0.0,
+                "predicted_kwh": 7.4,
+                "predicted_minutes": 150,
+                "gain": 1.0,
+                "actual_kwh": None,
+                "forward": True,
+                "issued_at": at.isoformat(),
+                "rated_kw": 3.0,
+                "tracked": True,
+                "boundary": {
+                    "at": at.isoformat(),
+                    "counter": 100.0 + 7 * day,
+                    "deficit": 4.0,
+                    "generation": "a",
+                },
+                **changes,
+            }
+        )
+    return rows
+
+
+async def _capture(load, sid, cfg, *, delivered=7.0, level=None):
+    with (
+        patch.object(load, "load_configs", return_value={sid: cfg}),
+        patch(_STATS, return_value=delivered),
+        patch(_LEVEL, return_value=level) as recorded,
+    ):
+        await load.async_capture_and_log()
+    return recorded
+
+
+async def test_day_with_an_unknown_end_is_refused(hass, freezer):
+    """The tracker had no trusted tank reading when one day ended and the next began.
+
+    The recorded charge is no way out: it is the same ledger the tracker did not trust.
+    """
+    freezer.move_to("2026-01-13T21:59:00Z")
+    _, load = await _setup(hass, with_target=False)
+    sid, cfg = _track_tank(load)
+    rows = load.training[sid] = _forward_rows(datetime(2026, 1, 10, 12, tzinfo=dt_util.UTC), 4)
+    rows[1]["boundary"] = None
+    recorded = await _capture(load, sid, cfg, level=75.0)
+    recorded.assert_not_called()
+    assert [row.get("excluded") for row in rows[:3]] == ["untrusted_balance"] * 2 + [None]
+    assert load.models[sid].sample_count == 1
+
+
+@pytest.mark.parametrize("tank", [True, False])
+@pytest.mark.parametrize(
+    "next_prediction",
+    [
+        {"forward": None},  # made up for after the outage, so not a scheduled one
+        {"issued_at": "2026-01-11T18:05:00+00:00"},
+    ],
+)
+async def test_outage_at_the_end_of_a_day(hass, freezer, tank, next_prediction):
+    """The recorder fills an outage with the last value: such a day reads far too low."""
+    freezer.move_to("2026-01-11T21:59:00Z")
+    _, load = await _setup(hass, with_target=False)
+    sid, cfg = _track_tank(load) if tank else next(iter(load.load_configs().items()))
+    rows = load.training[sid] = _forward_rows(
+        datetime(2026, 1, 10, 12, tzinfo=dt_util.UTC), 2, tracked=tank
+    )
+    rows[1].update(next_prediction)
+    await _capture(load, sid, cfg, delivered=2.0, level=80.0)
+    assert rows[0]["actual_kwh"] is None and rows[0]["excluded"] == "missing_boundary"
+    assert load.model_for(sid).sample_count == 0
+
+
+async def test_open_days_expire_and_early_dropouts_come_back(hass, freezer):
+    freezer.move_to("2026-03-01T21:59:00Z")
+    _, load = await _setup(hass, with_target=False)
+    sid, cfg = _track_tank(load)
+
+    def days(month, day, hour=12, minute=0, **changes):
+        start = datetime(2026, month, day, hour, minute, tzinfo=dt_util.UTC)
+        return _forward_rows(start, 2, **changes)
+
+    old = days(1, 10)
+    # v0.18.0 gave up on a day after a week; the meter still has it.
+    recent = days(2, 10, excluded="changed_or_expired_window")
+    # Only whole hours are left of a day this old, so 14:30 can't be read in full.
+    part_hour = days(2, 15, 12, 30)
+    other_heater = days(2, 20, rated_kw=2.0)
+    load.training[sid] = [*old, *recent, *part_hour, *other_heater]
+    await _capture(load, sid, cfg)
+    assert old[0]["excluded"] == "expired" and old[0]["actual_kwh"] is None
+    assert recent[0]["demand_kwh"] == 7 and "excluded" not in recent[0]
+    assert part_hour[0]["excluded"] == "expired"
+    assert other_heater[0]["excluded"] == "changed_config"
+    assert load.models[sid].sample_count == 1
+
+
+async def test_old_day_without_switch_history_is_not_trusted(hass, freezer):
+    """Without a tank, only the switch history shows that a day ran as asked."""
+    freezer.move_to("2026-02-01T21:59:00Z")
+    _, load = await _setup(hass, with_target=False)
+    sid, cfg = next(iter(load.load_configs().items()))
+    cfg = replace(cfg, controlled_switch_entity="switch.lvv")
+    rows = load.training[sid] = _forward_rows(
+        datetime(2026, 1, 20, 12, tzinfo=dt_util.UTC), 2, tracked=False
+    )
+    await _capture(load, sid, cfg)
+    assert rows[0]["actual_kwh"] == 7.0 and rows[0]["clean_cycle"] is False
+    assert load.model_for(sid).sample_count == 0
+
+
+async def test_open_evening_row_needs_both_tank_readings(hass, freezer):
+    """A row from v0.17 left open by an upgrade: the end is read back, or refused."""
+    freezer.move_to("2026-01-12T21:59:00Z")
+    _, load = await _setup(hass, with_target=False)
+    sid, cfg = _track_tank(load)
+
+    def evening_rows(noted_at="2026-01-10T21:59:00+00:00"):
+        done = {
+            "date": "2026-01-10",
+            "actual_kwh": 6.0,
+            "tank_deficit_end_kwh": 5.0,
+            "tank_deficit_end_at": noted_at,
+        }
+        missed = {
+            "date": "2026-01-11",
+            "guests": 0.0,
+            "predicted_kwh": 7.4,
+            "gain": 1.0,
+            "actual_kwh": None,
+            "capture_window_start": "2026-01-10T21:55:00+00:00",
+            "capture_window_end": "2026-01-11T21:55:00+00:00",
+        }
+        forward = _forward_rows(datetime(2026, 1, 12, 12, tzinfo=dt_util.UTC), 1)
+        load.training[sid] = [done, missed, *forward]
+        return missed
+
+    row = evening_rows()
+    await _capture(load, sid, cfg, level=100.0)  # a full tank is a reading too
+    assert row["demand_kwh"] == 2.0 and load.models[sid].sample_count == 1
+    row = evening_rows()
+    await _capture(load, sid, cfg, level=None)
+    assert row["excluded"] == "untrusted_balance"
+    row = evening_rows(noted_at="2026-01-10T18:00:00+00:00")
+    await _capture(load, sid, cfg, level=80.0)
+    assert row["excluded"] == "untrusted_balance"
+    assert load.models[sid].sample_count == 1
+
+
+async def test_a_hole_in_the_statistics_does_not_hold_up_later_days(hass, freezer):
+    freezer.move_to("2026-01-13T21:59:00Z")
+    _, load = await _setup(hass, with_target=False)
+    sid, cfg = _track_tank(load)
+    rows = _forward_rows(datetime(2026, 1, 10, 12, tzinfo=dt_util.UTC), 5)
+    tomorrow = rows.pop()
+    load.training[sid] = rows
+
+    async def delivered(_hass, _entity, start, _end):
+        return None if start.day == 11 else 7.0
+
+    with (
+        patch.object(load, "load_configs", return_value={sid: cfg}),
+        patch(_STATS, side_effect=delivered) as read,
+    ):
+        await load.async_capture_and_log()
+        assert [row["actual_kwh"] for row in rows] == [7.0, None, 7.0, None]
+        # The newest finished day is in, so there is no reason to retry all night …
+        assert load.jobs[sid]["capture"] == dt_util.now().date().isoformat()
+        # … but the next nightly run gives the gap another chance.
+        freezer.tick(timedelta(days=1))
+        rows.append(tomorrow)
+        await load.async_capture_and_log()
+    assert [call.args[2].day for call in read.await_args_list] == [10, 11, 12, 11, 13]
+
+
+def test_overdue_reading():
+    first = datetime(2026, 1, 10, 12, tzinfo=dt_util.UTC)
+    rows = _forward_rows(first, 5)
+    now = datetime(2026, 1, 14, 15, tzinfo=dt_util.UTC)
+    tried = now - timedelta(minutes=20)
+    # Nothing read since the 10th, and the job did try.
+    assert overdue_since(rows, now, tried) == first
+    # Home Assistant was off: the days are waiting, but nobody has tried yet.
+    assert overdue_since(rows, now, now - timedelta(days=6)) is None
+    assert overdue_since(rows, now, None) is None
+    # A gap before the last reading is no reason to alert, and the day that
+    # ended this afternoon is read tonight.
+    rows[2]["actual_kwh"] = 7.0
+    assert overdue_since(rows, now, tried) is None
+    # A day that can't be judged is not waiting for a reading.
+    rows[2]["actual_kwh"] = None
+    for row in rows[:4]:
+        row["excluded"] = "changed_config"
+    assert overdue_since(rows, now, tried) is None
+    assert overdue_since([], now, tried) is None
+
+
+def test_capture_right_after_the_prediction_is_not_overdue():
+    """Then each day waits a little over 24 hours for its reading, every day."""
+    first = datetime(2026, 1, 10, 12, tzinfo=dt_util.UTC)
+    rows = _forward_rows(first, 3)
+    captured = first + timedelta(days=1, minutes=3)
+    assert overdue_since(rows, captured + timedelta(hours=23, minutes=58), captured) is None

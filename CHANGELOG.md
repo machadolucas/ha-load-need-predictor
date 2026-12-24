@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.18.1 — 2026-12-24
+
+- Fix the daily forecast that stopped learning when "Delivered runtime sensor" is
+  a rolling value such as "runtime in the last 24 h". Such a sensor has no running
+  total to read. The energy meter now takes over, and the form accepts only
+  sensors that count up.
+- Learn missed days afterwards from stored statistics, oldest first and up to 30
+  days back. A restart during the day no longer discards it.
+- Fix daily readings that were shifted by an hour because the job fires a few
+  milliseconds after the full hour.
+- Score days with guests without learning from them. Their generous allowance
+  would otherwise lower the forecast for ordinary days.
+- Report in Repairs when daily readings stop for about two days.
+- Follow an edit of the electricity fees within about an hour instead of blending
+  old and new fees for two weeks.
+
 ## 0.18.0 — 2026-12-19
 
 - Freeze scheduled predictions and score them between consecutive scheduled

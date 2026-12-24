@@ -103,7 +103,9 @@
       "error": {
         "invalid_runtime_band": "No whole 15-minute step fits between the minimum and maximum minutes/day (e.g. min 40 / max 40). Widen the range so it contains at least one multiple of 15 (e.g. 45).",
         "heating_needs_switch": "The heating-active detector needs the controlled switch too: the tank charge is calibrated at 'contactor on + element idle', which can't be seen without the switch.",
-        "invalid_shower_temperature": "Preferred shower temperature must be between 30 and 45 °C."
+        "invalid_shower_temperature": "Preferred shower temperature must be between 30 and 45 °C.",
+        "energy_not_total": "This sensor keeps no running total, so a day's energy can't be read from it. Choose a meter that only counts up (state class total or total_increasing).",
+        "runtime_not_total": "This sensor keeps no running total, so a day's runtime can't be read from it. A rolling value such as 'runtime in the last 24 h' doesn't work. Choose a counter (state class total or total_increasing), or leave this empty to use the energy meter."
       }
     },
     "price_forecast": {
@@ -201,6 +203,10 @@
     "wattcast_unreachable": {
       "title": "Wattcast price forecast unreachable",
       "description": "The Wattcast price forecast for zone {zone} could not be fetched for more than {hours} hours (last success: {last_success}; last error: {error}). The last cached forecast is still being used while it lasts, and the local model fills the rest. This clears automatically once a fetch succeeds."
+    },
+    "daily_reading_missing": {
+      "title": "No daily energy readings for {load}",
+      "description": "The daily energy reading for {load} has been missing since {since}. The forecast still works, but it has stopped learning. Check that {source} is available and has long-term statistics (Developer tools → Statistics), or choose another energy meter in Settings → Devices & services → Load Need Predictor. Missed days are filled in once readings return, up to 30 days back, and this notice then clears by itself."
     }
   },
   "services": {
